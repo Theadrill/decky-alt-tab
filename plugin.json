@@ -1,0 +1,11 @@
+{
+  "name": "Alt+Tab Switcher",
+  "author": "Theadrill",
+  "flags": [],
+  "api_version": 1,
+  "publish": {
+    "tags": ["alt-tab", "window", "keyboard", "desktop"],
+    "description": "Windows-style Alt+Tab window switcher with live thumbnails for Game Mode. Hold Alt, Tab to cycle, release to switch; Super opens the switcher too. Physical keyboard required.",
+    "image": "https://opengraph.githubassets.com/1/Theadrill/decky-alt-tab"
+  }
+}

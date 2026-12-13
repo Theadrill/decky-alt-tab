@@ -1,0 +1,727 @@
+#!/usr/bin/env python3
+"""Alt+Tab switcher for SteamOS Game Mode (prototype daemon).
+
+Mechanism (proven on-device):
+- Our own fullscreen X11 window on DISPLAY :1 carries STEAM_GAME=777001,
+  so gamescope lists it as a focusable app.
+- Normally it is mapped but never painted (its appid is absent from
+  GAMESCOPECTRL_BASELAYER_APPID on DISPLAY :0).
+- Alt+Tab (seen via evdev, listen-only): prepend 777001 to BASELAYER ->
+  gamescope paints OUR window. Tab cycles, release Alt commits by
+  writing the chosen appid first, then restoring the rest.
+- Super tap: sticky version of the switcher (Enter commits, Esc cancels).
+"""
+import glob
+import os
+import queue
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+os.environ['DISPLAY'] = ':1'
+APPID = '777001'
+LOG_PATH = os.environ.get('ALTTAB_LOG', '/tmp/opencode/alttab-daemon.log')
+
+logf = open(LOG_PATH, 'a', buffering=1)
+def log(*a):
+    print(*a, file=logf, flush=True)
+    print(*a, flush=True)
+
+def xprop(args, disp, timeout=8):
+    try:
+        r = subprocess.run(['xprop'] + args, env={**os.environ, 'DISPLAY': disp},
+                           capture_output=True, text=True, timeout=timeout)
+        return r.stdout.strip()
+    except Exception as e:
+        return ''
+
+def read_cardinal_root(prop, disp=':0'):
+    out = xprop(['-root', prop], disp)
+    if '=' not in out:
+        return []
+    return [x.strip() for x in out.split('=', 1)[1].split(',') if x.strip()]
+
+def set_baselayer(appids):
+    val = ', '.join(appids)
+    xprop(['-root', '-f', 'GAMESCOPECTRL_BASELAYER_APPID', '32c',
+           '-set', 'GAMESCOPECTRL_BASELAYER_APPID', val], ':0')
+
+def focused_app():
+    v = read_cardinal_root('GAMESCOPE_FOCUSED_APP')
+    return v[0] if v else None
+
+# ---------------- evdev ----------------
+from evdev import InputDevice, ecodes
+
+KEYS = {
+    'LALT': ecodes.KEY_LEFTALT, 'RALT': ecodes.KEY_RIGHTALT,
+    'TAB': ecodes.KEY_TAB, 'ESC': ecodes.KEY_ESC, 'ENTER': ecodes.KEY_ENTER,
+    'UP': ecodes.KEY_UP, 'DOWN': ecodes.KEY_DOWN, 'LEFT': ecodes.KEY_LEFT,
+    'RIGHT': ecodes.KEY_RIGHT,
+    'LSHIFT': ecodes.KEY_LEFTSHIFT, 'RSHIFT': ecodes.KEY_RIGHTSHIFT,
+    'LMETA': ecodes.KEY_LEFTMETA, 'RMETA': ecodes.KEY_RIGHTMETA,
+}
+REV = {v: k for k, v in KEYS.items()}
+ev_queue = queue.Queue()
+
+def evdev_worker(path):
+    try:
+        dev = InputDevice(path)
+    except Exception as e:
+        log('evdev open fail', path, e)
+        return
+    log('evdev listening:', path, dev.name)
+    try:
+        for ev in dev.read_loop():
+            if ev.type == ecodes.EV_KEY and ev.code in REV:
+                if ev.value != 2:
+                    log('ev', dev.name[:24], REV[ev.code], ev.value)
+                ev_queue.put((REV[ev.code], ev.value))  # 1 press, 2 repeat, 0 release
+    except Exception as e:
+        log('evdev loop end', path, e)
+
+def is_keyboard(path):
+    try:
+        dev = InputDevice(path)
+        caps = dev.capabilities().get(ecodes.EV_KEY, [])
+        dev.close()
+        return ecodes.KEY_TAB in caps and ecodes.KEY_LEFTALT in caps
+    except Exception:
+        return False
+
+def evdev_supervisor():
+    seen = set()
+    while True:
+        candidates = sorted(glob.glob('/dev/input/by-id/*event-kbd*')) + \
+                     sorted(glob.glob('/dev/input/event[0-9]*'))
+        for path in candidates:
+            if path in seen:
+                continue
+            # resolve symlinks to avoid double-opening the same node
+            try:
+                real = os.path.realpath(path)
+            except Exception:
+                real = path
+            if real in seen:
+                continue
+            if is_keyboard(path):
+                seen.add(path)
+                seen.add(real)
+                threading.Thread(target=evdev_worker, args=(path,), daemon=True).start()
+        time.sleep(5)
+
+# ---------------- MRU tracker ----------------
+mru = []          # appids, most recent first (excluding ours)
+mru_lock = threading.Lock()
+
+def mru_push(appid):
+    if not appid or appid == APPID:
+        return
+    with mru_lock:
+        if appid in mru:
+            mru.remove(appid)
+        mru.insert(0, appid)
+
+def mru_snapshot():
+    with mru_lock:
+        return list(mru)
+
+def mru_thread():
+    last = None
+    while True:
+        cur = focused_app()
+        if cur and cur != last:
+            if cur != APPID:
+                mru_push(cur)
+            last = cur
+        time.sleep(0.25)
+
+# ---------------- Tk window ----------------
+import tkinter as tk
+import tkinter.font as tkfont
+
+root = tk.Tk()
+root.title('AltTabSwitcher')
+root.geometry('1280x800+0+0')
+cv = tk.Canvas(root, width=1280, height=800, bg='#101216', highlightthickness=0)
+cv.pack(fill='both', expand=True)
+root.update_idletasks()
+
+def find_toplevel():
+    try:
+        r = subprocess.run(['xdotool', 'search', '--name', '^AltTabSwitcher$'],
+                           env={**os.environ, 'DISPLAY': ':1'}, capture_output=True, text=True, timeout=8)
+        ids = [x for x in r.stdout.split() if x.strip()]
+        return ids
+    except Exception:
+        return []
+
+for cand in find_toplevel() + [str(root.winfo_id())]:
+    xprop(['-id', cand, '-f', 'STEAM_GAME', '32c', '-set', 'STEAM_GAME', APPID], ':1')
+root.deiconify()
+root.lift()
+root.update()
+log('switcher window mapped, ids:', find_toplevel(), 'tk id:', root.winfo_id())
+
+def app_info():
+    """appid -> (window title, window id) from FOCUSABLE_WINDOWS triplets."""
+    vals = read_cardinal_root('GAMESCOPE_FOCUSABLE_WINDOWS')
+    info = {}
+    for i in range(0, len(vals) - 2, 3):
+        win, appid = vals[i], vals[i + 1]
+        if appid in (APPID, '769') or appid in info:
+            continue
+        out = xprop(['-id', win, '_NET_WM_NAME'], ':1')
+        name = out.split('=', 1)[1].strip().strip('"') if '=' in out else ''
+        import re as _re
+        wc = xprop(['-id', win, 'WM_CLASS'], ':1')
+        classes = _re.findall(r'"([^"]*)"', wc)
+        pid = vals[i + 2] if i + 2 < len(vals) else None
+        info[appid] = (name or ('App ' + appid), win, [c for c in classes if c], pid)
+    return info
+
+def load_shortcut_icons():
+    """Parse shortcuts.vdf -> list of (exe, icon, name). Binary KeyValues."""
+    import struct
+    paths = glob.glob(os.path.expanduser('~/.local/share/Steam/userdata/*/config/shortcuts.vdf'))
+    if not paths:
+        return []
+    try:
+        data = open(paths[0], 'rb').read()
+    except Exception:
+        return []
+    pos = 0
+    def cstr():
+        nonlocal pos
+        end = data.index(b'\x00', pos)
+        s = data[pos:end].decode('utf-8', 'ignore'); pos = end + 1; return s
+    def cint(fmt):
+        nonlocal pos
+        v = struct.unpack_from(fmt, data, pos)[0]; pos += struct.calcsize(fmt); return v
+    def parse_obj():
+        nonlocal pos
+        out = {}
+        while True:
+            t = data[pos]; pos += 1
+            if t == 8:
+                break
+            key = cstr()
+            if t == 0:
+                out[key] = parse_obj()
+            elif t == 1:
+                out[key] = cstr()
+            elif t == 2:
+                out[key] = cint('<i')
+            elif t == 3:
+                out[key] = cint('<f')
+            elif t in (4, 6):
+                out[key] = cint('<I')
+            elif t == 7:
+                out[key] = cint('<Q')
+            elif t == 5:
+                chars = []
+                while True:
+                    c = cint('<H')
+                    if c == 0:
+                        break
+                    chars.append(c)
+                out[key] = b''.join(struct.pack('<H', c) for c in chars).decode('utf-16-le', 'ignore')
+            else:
+                raise ValueError('vdf type %d' % t)
+        return out
+    try:
+        apps = parse_obj().get('shortcuts', {})
+    except Exception as e:
+        log('shortcuts.vdf parse fail:', e)
+        return []
+    out = []
+    for e in apps.values():
+        if isinstance(e, dict):
+            out.append(((e.get('Exe') or '').strip('"'), e.get('icon') or '', e.get('AppName') or ''))
+    return out
+
+SHORTCUT_ICONS = load_shortcut_icons()
+
+ICON_DIR = os.environ.get('ALTTAB_ICON_DIR', '/tmp/opencode/alttab-icons')
+os.makedirs(ICON_DIR, exist_ok=True)
+ICON_CACHE = {}  # (appid, win) -> path or None
+
+THEME_DIRS = [
+    os.path.expanduser('~/.local/share/icons/hicolor'),
+    '/usr/share/icons/hicolor',
+    os.path.expanduser('~/.local/share/flatpak/exports/share/icons/hicolor'),
+    '/var/lib/flatpak/exports/share/icons/hicolor',
+]
+
+def theme_icon_file(names):
+    sizes = ['512x512', '256x256', '128x128', '64x64', '48x48', 'scalable']
+    exts = ['.png', '.svg', '.jpg', '.jpeg', '.xpm']
+    for base in THEME_DIRS:
+        for name in names:
+            for sz in sizes:
+                for ext in exts:
+                    p = os.path.join(base, sz, 'apps', name + ext)
+                    if os.path.exists(p):
+                        return p
+            for p in sorted(glob.glob(os.path.join(base, '*', 'apps', name + '.*'))):
+                if os.path.splitext(p)[1].lower() in exts:
+                    return p
+    return None
+
+def rasterize_to_png(src, dst):
+    try:
+        import gi
+        gi.require_version('GdkPixbuf', '2.0')
+        from gi.repository import GdkPixbuf
+        pb = GdkPixbuf.Pixbuf.new_from_file(src)
+        # trim transparent borders so artwork fills the 44px box
+        try:
+            if pb.get_n_channels() >= 4 and pb.get_has_alpha():
+                W, H = pb.get_width(), pb.get_height()
+                pxb, rs, chn = pb.get_pixels(), pb.get_rowstride(), pb.get_n_channels()
+                minx, miny, maxx, maxy = W, H, -1, -1
+                for yy0 in range(H):
+                    row0 = yy0 * rs
+                    for xx0 in range(W):
+                        if pxb[row0 + xx0 * chn + 3] > 0:
+                            if xx0 < minx: minx = xx0
+                            if xx0 > maxx: maxx = xx0
+                            if yy0 < miny: miny = yy0
+                            if yy0 > maxy: maxy = yy0
+                if maxx >= minx and maxy >= miny:
+                    pb = pb.new_subpixbuf(minx, miny, maxx - minx + 1, maxy - miny + 1)
+        except Exception:
+            pass
+        w, h = pb.get_width(), pb.get_height()
+        if max(w, h) > 44:
+            s = 44 / max(w, h)
+            pb = pb.scale_simple(max(1, round(w * s)), max(1, round(h * s)),
+                                 GdkPixbuf.InterpType.BILINEAR)
+        pb.savev(dst, 'png', [], [])
+        return dst
+    except Exception as e:
+        log('rasterize fail', src, e)
+        return None
+
+def fetch_icon_path(appid, win, class_candidates=(), pid=None):
+    """Return a local image path (PPM from _NET_WM_ICON, Steam PNG, or theme icon), or None."""
+    key = (appid, win)
+    if key in ICON_CACHE:
+        return ICON_CACHE[key]
+    path = None
+    # 1) _NET_WM_ICON (ARGB CARDINAL) -> scaled PPM file
+    try:
+        out = xprop(['-id', win, '-format', '_NET_WM_ICON', '32x', '_NET_WM_ICON'], ':1', timeout=15)
+        if '=' in out:
+            nums = [int(x, 16) for x in out.split('=', 1)[1].replace(',', ' ').split()]
+            if len(nums) >= 3:
+                w, h = nums[0], nums[1]
+                px = nums[2:2 + w * h]
+                if w > 0 and h > 0 and len(px) >= w * h:
+                    # trim transparent borders so artwork fills the 44px box
+                    minx, miny, maxx, maxy = w, h, -1, -1
+                    for yy0 in range(h):
+                        base0 = yy0 * w
+                        for xx0 in range(w):
+                            if px[base0 + xx0] >> 24:
+                                if xx0 < minx: minx = xx0
+                                if xx0 > maxx: maxx = xx0
+                                if yy0 < miny: miny = yy0
+                                if yy0 > maxy: maxy = yy0
+                    if maxx < 0:
+                        raise ValueError('icon fully transparent')
+                    cw, chh = maxx - minx + 1, maxy - miny + 1
+                    tw = max(1, round(cw * 44 / max(cw, chh)))
+                    th = max(1, round(chh * 44 / max(cw, chh)))
+                    buf = bytearray(b'P6\n%d %d\n255\n' % (tw, th))
+                    bg = (35, 38, 47)
+                    for yy in range(th):
+                        sy = miny + min(chh - 1, yy * chh // th)
+                        for xx in range(tw):
+                            sx = minx + min(cw - 1, xx * cw // tw)
+                            p = px[sy * w + sx]
+                            a = (p >> 24) & 0xff
+                            r, g, b = (p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff
+                            if a < 255:
+                                r = (r * a + bg[0] * (255 - a)) // 255
+                                g = (g * a + bg[1] * (255 - a)) // 255
+                                b = (b * a + bg[2] * (255 - a)) // 255
+                            buf += bytes((r, g, b))
+                    path = os.path.join(ICON_DIR, '%s_%s.ppm' % (appid, win))
+                    with open(path, 'wb') as f:
+                        f.write(bytes(buf))
+    except Exception as e:
+        log('icon _NET_WM_ICON fail', appid, e)
+    # 2) Steam librarycache PNG fallback
+    if path is None:
+        cand = os.path.expanduser('~/.local/share/Steam/appcache/librarycache/%s.png' % appid)
+        if os.path.exists(cand):
+            path = cand
+    # 3) Freedesktop icon theme by WM_CLASS (e.g. orca-ide)
+    if path is None and class_candidates:
+        src = theme_icon_file(list(class_candidates))
+        if src:
+            dst = os.path.join(ICON_DIR, '%s_%s_theme.png' % (appid, win))
+            path = rasterize_to_png(src, dst) or src
+            log('icon via theme', appid, src, '->', path)
+    # 4) Steam shortcut icon (shortcuts.vdf), matched by process exe/cmdline
+    if path is None and pid:
+        cands = []
+        try:
+            cands.append(os.readlink('/proc/%s/exe' % pid))
+        except Exception:
+            pass
+        try:
+            raw = open('/proc/%s/cmdline' % pid, 'rb').read()
+            cands += [c.decode('utf-8', 'ignore') for c in raw.split(b'\x00') if c]
+        except Exception:
+            pass
+        for (exe, icon, _nm) in SHORTCUT_ICONS:
+            if not icon or not exe:
+                continue
+            if any(c == exe or c.endswith(exe) or exe.endswith(c) for c in cands if c):
+                if icon.startswith('/'):
+                    if os.path.exists(icon):
+                        dst = os.path.join(ICON_DIR, '%s_%s_vdf.png' % (appid, win))
+                        path = rasterize_to_png(icon, dst) or icon
+                        log('icon via vdf path', appid, icon, '->', path)
+                else:
+                    src = theme_icon_file([icon])
+                    if src:
+                        dst = os.path.join(ICON_DIR, '%s_%s_vdf.png' % (appid, win))
+                        path = rasterize_to_png(src, dst) or src
+                        log('icon via vdf theme', appid, icon, src, '->', path)
+                if path:
+                    break
+    ICON_CACHE[key] = path
+    return path
+
+_X11 = None
+_X11_ERR_HANDLER = None
+
+def _x11():
+    global _X11, _X11_ERR_HANDLER
+    if _X11 is not None:
+        return _X11
+    import ctypes
+    lib = ctypes.CDLL('libX11.so.6')
+    lib.XOpenDisplay.restype = ctypes.c_void_p
+    lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    lib.XGetGeometry.restype = ctypes.c_int
+    lib.XGetGeometry.argtypes = [ctypes.c_void_p, ctypes.c_ulong,
+        ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint),
+        ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint)]
+    lib.XGetImage.restype = ctypes.c_void_p
+    lib.XGetImage.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
+                              ctypes.c_uint, ctypes.c_uint, ctypes.c_ulong, ctypes.c_int]
+    lib.XGetPixel.restype = ctypes.c_ulong
+    lib.XGetPixel.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+    lib.XDestroyImage.argtypes = [ctypes.c_void_p]
+    lib.XSetErrorHandler.restype = ctypes.c_void_p
+    lib.XSetErrorHandler.argtypes = [ctypes.c_void_p]
+    ERRF = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)
+    _X11_ERR_HANDLER = ERRF(lambda d: 0)
+    lib.XSetErrorHandler(ctypes.cast(_X11_ERR_HANDLER, ctypes.c_void_p))
+    dpy = lib.XOpenDisplay(b':1')
+    if not dpy:
+        raise RuntimeError('XOpenDisplay :1 failed')
+    lib.XSynchronize(ctypes.c_void_p(dpy), 1) if hasattr(lib, 'XSynchronize') else None
+    _X11 = (lib, dpy)
+    return _X11
+
+THUMB_TTL = int(os.environ.get('ALTTAB_THUMB_TTL', '300'))
+
+def capture_thumb(appid, win):
+    """Snapshot a window via XGetImage -> scaled PPM -> Tk PhotoImage (or None).
+
+    Per-app TTL cache: a thumbnail file younger than THUMB_TTL seconds is
+    reused as-is; each app has its own timer (file mtime), so Alt+Tab
+    stays instant and only expired apps are re-captured. Filenames are
+    fixed per (appid, window), so nothing accumulates on disk.
+    """
+    import ctypes
+    cache_path = os.path.join(ICON_DIR, 'thumb_%s_%s.ppm' % (appid, win))
+    try:
+        if os.path.exists(cache_path) and time.time() - os.path.getmtime(cache_path) < THUMB_TTL:
+            log('thumb cache hit', appid)
+            return tk.PhotoImage(file=cache_path)
+    except Exception:
+        pass
+    try:
+        lib, dpy = _x11()
+        root_id = ctypes.c_int(); gx = ctypes.c_int(); gy = ctypes.c_int()
+        gw = ctypes.c_uint(); gh = ctypes.c_uint(); gb = ctypes.c_uint(); gd = ctypes.c_uint()
+        if lib.XGetGeometry(dpy, int(win), ctypes.byref(root_id), ctypes.byref(gx),
+                            ctypes.byref(gy), ctypes.byref(gw), ctypes.byref(gh),
+                            ctypes.byref(gb), ctypes.byref(gd)) == 0:
+            return None
+        w, h = gw.value, gh.value
+        if w <= 0 or h <= 0:
+            return None
+        img = lib.XGetImage(dpy, int(win), 0, 0, w, h, 0xFFFFFFFF, 2)
+        if not img:
+            return None
+        try:
+            BOXW, BOXH = 184, 116
+            s = min(BOXW / w, BOXH / h)
+            tw = max(1, round(w * s)); th = max(1, round(h * s))
+            buf = bytearray(b'P6\n%d %d\n255\n' % (tw, th))
+            for yy in range(th):
+                sy = min(h - 1, yy * h // th)
+                for xx in range(tw):
+                    sx = min(w - 1, xx * w // tw)
+                    p = lib.XGetPixel(img, sx, sy)
+                    buf += bytes(((p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff))
+        finally:
+            lib.XDestroyImage(img)
+        path = os.path.join(ICON_DIR, 'thumb_%s_%s.ppm' % (appid, win))
+        with open(path, 'wb') as f:
+            f.write(bytes(buf))
+        return tk.PhotoImage(file=path)
+    except Exception as e:
+        log('capture_thumb fail', appid, win, e)
+        return None
+
+def load_icon_image(path):
+    try:
+        img = tk.PhotoImage(file=path)
+        m = max(img.width(), img.height())
+        if m > 44:
+            f = (m + 43) // 44
+            img = img.subsample(f, f)
+        return img
+    except Exception:
+        return None
+
+def focusable_apps():
+    # 769 is Steam itself (its window lives on :0); never list it.
+    return [a for a in read_cardinal_root('GAMESCOPE_FOCUSABLE_APPS') if a not in (APPID, '769')]
+
+# ---------------- session state ----------------
+class Session:
+    def __init__(self, sticky):
+        self.sticky = sticky
+        self.saved = read_cardinal_root('GAMESCOPECTRL_BASELAYER_APPID')
+        self.current = focused_app()
+        hist = mru_snapshot()
+        # Fixed order (gamescope focusable order) — positions never move
+        # between sessions. MRU is only used for the initial selection:
+        # Alt+Tab starts on the previously focused app.
+        self.apps = focusable_apps()
+        info = app_info()
+        self.names = {a: n for a, (n, w, c, p) in info.items()}
+        self.images = {}
+        self.thumbs = {}
+        self._refs = []
+        for appid in self.apps:
+            _n, win, classes, pid = info.get(appid, (None, None, [], None))
+            path = fetch_icon_path(appid, win, classes, pid) if win else None
+            img = load_icon_image(path) if path else None
+            if img is not None:
+                self.images[appid] = img
+                self._refs.append(img)
+            thumb = capture_thumb(appid, win) if win else None
+            if thumb is not None:
+                self.thumbs[appid] = thumb
+                self._refs.append(thumb)
+        prev = next((a for a in hist if a != self.current), None)
+        if sticky:
+            self.sel = self.apps.index(self.current) if self.current in self.apps else 0
+        elif prev in self.apps:
+            self.sel = self.apps.index(prev)
+        elif self.current in self.apps and len(self.apps) > 1:
+            self.sel = (self.apps.index(self.current) + 1) % len(self.apps)
+        else:
+            self.sel = 0
+        # raise our window
+        set_baselayer([APPID] + self.saved)
+        draw(self)
+        log('session start sticky=%s apps=%s sel=%d current=%s' % (sticky, self.apps, self.sel, self.current))
+
+    def commit(self):
+        chosen = self.apps[self.sel] if self.apps else None
+        rest = [a for a in self.saved if a != APPID and a != chosen]
+        if chosen:
+            set_baselayer([chosen] + rest)
+        else:
+            set_baselayer(self.saved)
+        log('commit ->', chosen)
+        return chosen
+
+    def cancel(self):
+        set_baselayer(self.saved)
+        log('cancel, restored', self.saved)
+
+session = None
+alt_down = False
+shift_down = False
+meta_down_at = None
+
+NAME_FONT = tkfont.Font(family='Sans', size=22)
+NAME_FONT16 = tkfont.Font(family='Sans', size=16)
+ROW_RECTS = []
+
+def fit_text(text, max_w, font=None):
+    font = font or NAME_FONT
+    text = ' '.join(str(text).split())
+    if font.measure(text) <= max_w:
+        return text
+    ell = '…'
+    while text and font.measure(text + ell) > max_w:
+        text = text[:-1]
+    return text + ell
+
+def draw(sess):
+    ROW_RECTS.clear()
+    cv.delete('all')
+    cv.create_rectangle(0, 0, 1280, 800, fill='#101216')
+    if not sess.apps:
+        cv.create_text(640, 400, text='(nenhuma janela)', fill='#8a90a3', font=('Sans', 24))
+        root.update_idletasks()
+        return
+    n = len(sess.apps)
+    CARD_W, CARD_H, THUMB_H, GAP = 204, 172, 116, 12
+    cols = max(1, min(n, 5))
+    rows = (n + cols - 1) // cols
+    panel_w = cols * CARD_W + (cols - 1) * GAP + 32
+    panel_h = 64 + rows * (CARD_H + GAP) - GAP + 18
+    px = (1280 - panel_w) // 2
+    py = (800 - panel_h) // 2
+    cv.create_rectangle(px, py, px + panel_w, py + panel_h, fill='#23262f', outline='#4a5064', width=3)
+    title = 'Alternar janela' + ('  (Enter confirma, Esc cancela)' if sess.sticky else '  (solte o Alt para trocar)')
+    cv.create_text(640, py + 32, text=title, fill='#e8eaf0', font=('Sans', 22, 'bold'))
+    for i, appid in enumerate(sess.apps):
+        r, c = divmod(i, cols)
+        cx = px + 16 + c * (CARD_W + GAP)
+        cy = py + 64 + r * (CARD_H + GAP)
+        sel = (i == sess.sel)
+        cv.create_rectangle(cx, cy, cx + CARD_W, cy + CARD_H,
+                            fill='#2c3140' if sel else '#1d2027',
+                            outline='#6ea8ff' if sel else '#3a3f4d', width=3 if sel else 1)
+        ROW_RECTS.append((cx, cy, cx + CARD_W, cy + CARD_H, i))
+        name = sess.names.get(appid, 'App ' + appid)
+        thumb = sess.thumbs.get(appid)
+        icon = sess.images.get(appid)
+        cy_img = cy + 10 + THUMB_H // 2
+        if thumb is not None:
+            cv.create_image(cx + CARD_W // 2, cy_img, image=thumb, anchor='center')
+        elif icon is not None:
+            cv.create_image(cx + CARD_W // 2, cy_img, image=icon, anchor='center')
+        else:
+            cv.create_text(cx + CARD_W // 2, cy_img, text=('▸' if sel else '▫'),
+                           fill='#8a90a3', font=('Sans', 30), anchor='center')
+        fg = '#ffffff' if sel else '#c9cedb'
+        label = fit_text(name, CARD_W - 20, NAME_FONT16)
+        cv.create_text(cx + CARD_W // 2, cy + 10 + THUMB_H + 26, text=label,
+                       fill=fg, font=('Sans', 16), anchor='center')
+    root.update_idletasks()
+
+def end_session(commit):
+    global session
+    if session is None:
+        return
+    chosen = session.commit() if commit else (session.cancel() or None)
+    session = None
+    mru_push(chosen) if chosen else None
+
+def on_canvas_click(event):
+    global session
+    if session is None:
+        return
+    for (x0, y0, x1, y1, idx) in ROW_RECTS:
+        if x0 <= event.x <= x1 and y0 <= event.y <= y1:
+            session.sel = idx
+            log('touch/click row', idx, session.apps[idx] if idx < len(session.apps) else '?')
+            end_session(commit=True)
+            return
+
+cv.bind('<Button-1>', on_canvas_click)
+
+def poll_events():
+    global session, alt_down, shift_down, meta_down_at
+    try:
+        while True:
+            name, val = ev_queue.get_nowait()
+            # --- modifiers tracking ---
+            if name in ('LALT', 'RALT'):
+                if val == 1:
+                    alt_down = True
+                    if session is None and not meta_down_at:
+                        # wait for Tab (real Alt+Tab) before opening
+                        pass
+                elif val == 0:
+                    alt_down = False
+                    if session is not None and not session.sticky:
+                        end_session(commit=True)
+                continue
+            if name in ('LSHIFT', 'RSHIFT'):
+                shift_down = (val != 0)
+                continue
+            if name in ('LMETA', 'RMETA'):
+                if val == 1:
+                    meta_down_at = time.time()
+                elif val == 0 and meta_down_at is not None:
+                    dt = time.time() - meta_down_at
+                    meta_down_at = None
+                    if dt < 0.35 and not alt_down:
+                        if session is None:
+                            session = Session(sticky=True)
+                        else:
+                            end_session(commit=False)
+                continue
+            # --- session keys ---
+            if session is not None and val in (1, 2):
+                if name == 'TAB':
+                    step = -1 if shift_down else 1
+                    session.sel = (session.sel + step) % len(session.apps)
+                    draw(session)
+                elif session.sticky and name in ('DOWN', 'RIGHT'):
+                    session.sel = (session.sel + 1) % len(session.apps)
+                    draw(session)
+                elif session.sticky and name in ('UP', 'LEFT'):
+                    session.sel = (session.sel - 1) % len(session.apps)
+                    draw(session)
+                elif name == 'ESC':
+                    end_session(commit=False)
+                elif session.sticky and name == 'ENTER':
+                    end_session(commit=True)
+                continue
+            # --- start Alt+Tab session on first Tab while Alt held ---
+            # The opening Tab press only opens; Session already selected
+            # the previous app. Further Tab presses cycle.
+            if name == 'TAB' and val == 1 and alt_down and session is None:
+                session = Session(sticky=False)
+    except queue.Empty:
+        pass
+    root.after(25, poll_events)
+
+def cleanup(*_):
+    try:
+        if session is not None:
+            session.cancel()
+        else:
+            cur = read_cardinal_root('GAMESCOPECTRL_BASELAYER_APPID')
+            cur = [a for a in cur if a != APPID]
+            if cur:
+                set_baselayer(cur)
+    except Exception as e:
+        log('cleanup err', e)
+    try:
+        root.destroy()
+    except Exception:
+        pass
+    log('exit')
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, cleanup)
+signal.signal(signal.SIGINT, cleanup)
+
+threading.Thread(target=evdev_supervisor, daemon=True).start()
+threading.Thread(target=mru_thread, daemon=True).start()
+mru_push(focused_app())
+log('daemon ready. FOCUSABLE_APPS =', focusable_apps())
+root.after(25, poll_events)
+root.mainloop()
