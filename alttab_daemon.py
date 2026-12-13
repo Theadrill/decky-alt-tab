@@ -78,7 +78,7 @@ def evdev_worker(path):
             if ev.type == ecodes.EV_KEY and ev.code in REV:
                 if ev.value != 2:
                     log('ev', dev.name[:24], REV[ev.code], ev.value)
-                ev_queue.put((REV[ev.code], ev.value))  # 1 press, 2 repeat, 0 release
+                ev_queue.put((dev.name, REV[ev.code], ev.value))  # 1 press, 2 repeat, 0 release
     except Exception as e:
         log('evdev loop end', path, e)
 
@@ -433,6 +433,7 @@ def _x11():
     return _X11
 
 THUMB_TTL = int(os.environ.get('ALTTAB_THUMB_TTL', '300'))
+LAYOUT = os.environ.get('ALTTAB_LAYOUT', 'thumbs').lower()
 
 def capture_thumb(appid, win):
     """Snapshot a window via XGetImage -> scaled PPM -> Tk PhotoImage (or None).
@@ -485,12 +486,12 @@ def capture_thumb(appid, win):
         log('capture_thumb fail', appid, win, e)
         return None
 
-def load_icon_image(path):
+def load_icon_image(path, target=44):
     try:
         img = tk.PhotoImage(file=path)
         m = max(img.width(), img.height())
-        if m > 44:
-            f = (m + 43) // 44
+        if m > target:
+            f = (m + target - 1) // target
             img = img.subsample(f, f)
         return img
     except Exception:
@@ -514,6 +515,7 @@ class Session:
         info = app_info()
         self.names = {a: n for a, (n, w, c, p) in info.items()}
         self.images = {}
+        self.small_images = {}
         self.thumbs = {}
         self._refs = []
         for appid in self.apps:
@@ -523,7 +525,11 @@ class Session:
             if img is not None:
                 self.images[appid] = img
                 self._refs.append(img)
-            thumb = capture_thumb(appid, win) if win else None
+            simg = load_icon_image(path, 24) if path else None
+            if simg is not None:
+                self.small_images[appid] = simg
+                self._refs.append(simg)
+            thumb = capture_thumb(appid, win) if (win and LAYOUT == 'thumbs') else None
             if thumb is not None:
                 self.thumbs[appid] = thumb
                 self._refs.append(thumb)
@@ -558,6 +564,8 @@ class Session:
 session = None
 alt_down = False
 shift_down = False
+alt_devices = set()
+shift_devices = set()
 meta_down_at = None
 
 NAME_FONT = tkfont.Font(family='Sans', size=22)
@@ -580,6 +588,35 @@ def draw(sess):
     cv.create_rectangle(0, 0, 1280, 800, fill='#101216')
     if not sess.apps:
         cv.create_text(640, 400, text='(nenhuma janela)', fill='#8a90a3', font=('Sans', 24))
+        root.update_idletasks()
+        return
+    if LAYOUT != 'thumbs':
+        # List layout: icon + name rows (no thumbnail captures).
+        n = len(sess.apps)
+        row_h = 52
+        panel_h = 90 + n * row_h + 30
+        y0 = (800 - panel_h) // 2
+        cv.create_rectangle(240, y0, 1040, y0 + panel_h, fill='#23262f', outline='#4a5064', width=3)
+        title = 'Alternar janela' + ('  (Enter confirma, Esc cancela)' if sess.sticky else '  (solte o Alt para trocar)')
+        cv.create_text(640, y0 + 45, text=title, fill='#e8eaf0', font=('Sans', 22, 'bold'))
+        for i, appid in enumerate(sess.apps):
+            y = y0 + 90 + i * row_h
+            name = sess.names.get(appid, 'App ' + appid)
+            fg = '#ffffff' if i == sess.sel else '#c9cedb'
+            if i == sess.sel:
+                cv.create_rectangle(260, y - 26, 1020, y + 26, fill='#3b4a73', outline='')
+            img = sess.images.get(appid)
+            if img is not None:
+                cv.create_text(268, y, text=('▸' if i == sess.sel else ''), fill=fg, font=('Sans', 22), anchor='w')
+                cv.create_image(318, y, image=img, anchor='center')
+                tx = 352
+                label = fit_text(name, 1020 - tx - 12)
+            else:
+                tx = 300
+                marker = '▸ ' if i == sess.sel else '  '
+                label = fit_text(marker + name, 1020 - tx - 12)
+            ROW_RECTS.append((260, y - 26, 1020, y + 26, i))
+            cv.create_text(tx, y, text=label, fill=fg, font=('Sans', 22), anchor='w')
         root.update_idletasks()
         return
     n = len(sess.apps)
@@ -614,9 +651,20 @@ def draw(sess):
             cv.create_text(cx + CARD_W // 2, cy_img, text=('▸' if sel else '▫'),
                            fill='#8a90a3', font=('Sans', 30), anchor='center')
         fg = '#ffffff' if sel else '#c9cedb'
-        label = fit_text(name, CARD_W - 20, NAME_FONT16)
-        cv.create_text(cx + CARD_W // 2, cy + 10 + THUMB_H + 26, text=label,
-                       fill=fg, font=('Sans', 16), anchor='center')
+        label_y = cy + 10 + THUMB_H + 26
+        simg = sess.small_images.get(appid)
+        if simg is not None:
+            label = fit_text(name, CARD_W - 52, NAME_FONT16)
+            tw = NAME_FONT16.measure(label)
+            total = simg.width() + 8 + tw
+            ix = cx + CARD_W // 2 - total // 2
+            cv.create_image(ix + simg.width() // 2, label_y, image=simg, anchor='center')
+            cv.create_text(ix + simg.width() + 8, label_y, text=label,
+                           fill=fg, font=('Sans', 16), anchor='w')
+        else:
+            label = fit_text(name, CARD_W - 20, NAME_FONT16)
+            cv.create_text(cx + CARD_W // 2, label_y, text=label,
+                           fill=fg, font=('Sans', 16), anchor='center')
     root.update_idletasks()
 
 def end_session(commit):
@@ -644,21 +692,23 @@ def poll_events():
     global session, alt_down, shift_down, meta_down_at
     try:
         while True:
-            name, val = ev_queue.get_nowait()
-            # --- modifiers tracking ---
+            devname, name, val = ev_queue.get_nowait()
+            # --- modifiers tracking (per device: multiple keyboards) ---
             if name in ('LALT', 'RALT'):
                 if val == 1:
-                    alt_down = True
-                    if session is None and not meta_down_at:
-                        # wait for Tab (real Alt+Tab) before opening
-                        pass
+                    alt_devices.add(devname)
                 elif val == 0:
-                    alt_down = False
-                    if session is not None and not session.sticky:
-                        end_session(commit=True)
+                    alt_devices.discard(devname)
+                alt_down = bool(alt_devices)
+                if val == 0 and not alt_down and session is not None and not session.sticky:
+                    end_session(commit=True)
                 continue
             if name in ('LSHIFT', 'RSHIFT'):
-                shift_down = (val != 0)
+                if val == 1:
+                    shift_devices.add(devname)
+                elif val == 0:
+                    shift_devices.discard(devname)
+                shift_down = bool(shift_devices)
                 continue
             if name in ('LMETA', 'RMETA'):
                 if val == 1:

@@ -23,12 +23,21 @@ import decky
 #    shortcuts.vdf icon field matched by process exe.
 # Stopping the daemon (terminate) runs its cleanup handler, which
 # restores the previous BASELAYER order.
+#
+# Settings (persisted in the plugin settings dir):
+#  - enabled:   master toggle for the daemon;
+#  - layout:    "thumbs" (thumbnail grid) or "list" (icon+name rows);
+#  - thumb_ttl: seconds before re-taking an app's thumbnail (per-app
+#               timer; only used in thumbs layout).
+# Changing layout/ttl restarts the daemon with the new env vars.
 
 
 class _DaemonManager:
     def __init__(self):
         self.proc = None
         self.enabled = False
+        self.layout = "thumbs"
+        self.thumb_ttl = 300
         self.last_error = ""
         self._last_start = 0.0
 
@@ -43,17 +52,36 @@ class _DaemonManager:
     def _settings_path(self):
         return os.path.join(self._settings_dir(), "settings.json")
 
-    def _load_pref(self):
+    def _load_settings(self):
+        s = {"enabled": True, "layout": "thumbs", "thumb_ttl": 300}
         try:
             with open(self._settings_path()) as f:
-                return json.load(f).get("enabled", True)
+                data = json.load(f)
+            if isinstance(data, dict):
+                for k in s:
+                    if k in data:
+                        s[k] = data[k]
         except Exception:
-            return True
+            pass
+        self.enabled = bool(s["enabled"])
+        self.layout = s["layout"] if s["layout"] in ("list", "thumbs") else "thumbs"
+        try:
+            self.thumb_ttl = max(0, int(s["thumb_ttl"]))
+        except Exception:
+            self.thumb_ttl = 300
+        return s
 
-    def _save_pref(self, value):
+    def _save_settings(self):
         try:
             with open(self._settings_path(), "w") as f:
-                json.dump({"enabled": bool(value)}, f)
+                json.dump(
+                    {
+                        "enabled": bool(self.enabled),
+                        "layout": self.layout,
+                        "thumb_ttl": int(self.thumb_ttl),
+                    },
+                    f,
+                )
         except Exception:
             pass
 
@@ -90,6 +118,8 @@ class _DaemonManager:
         daemon = self._daemon_path()
         env = dict(os.environ)
         env["ALTTAB_LOG"] = self._log_path()
+        env["ALTTAB_LAYOUT"] = self.layout
+        env["ALTTAB_THUMB_TTL"] = str(int(self.thumb_ttl))
         env.setdefault("HOME", "/home/deck")
         xauth = "/home/deck/.Xauthority"
         if os.path.exists(xauth):
@@ -107,8 +137,13 @@ class _DaemonManager:
             self.enabled = True
             self.last_error = ""
             self._last_start = time.time()
-            self._save_pref(True)
-            decky.logger.info("Alt+Tab Switcher daemon started (pid %s)", self.proc.pid)
+            self._save_settings()
+            decky.logger.info(
+                "Alt+Tab Switcher daemon started (pid %s, layout=%s ttl=%s)",
+                self.proc.pid,
+                self.layout,
+                self.thumb_ttl,
+            )
         except Exception as e:
             self.last_error = str(e)
             decky.logger.warning("Alt+Tab Switcher daemon start failed: %s", e)
@@ -116,7 +151,7 @@ class _DaemonManager:
     def stop(self, save_pref=True):
         self.enabled = False
         if save_pref:
-            self._save_pref(False)
+            self._save_settings()
         if self._running():
             try:
                 self.proc.terminate()
@@ -129,6 +164,13 @@ class _DaemonManager:
         self.proc = None
         decky.logger.info("Alt+Tab Switcher daemon stopped")
 
+    def restart(self):
+        was_enabled = self.enabled
+        self.stop(save_pref=False)
+        self.enabled = was_enabled
+        if was_enabled:
+            self.start()
+
     def status(self):
         # Opportunistic restart if the daemon died while enabled
         # (throttled to one attempt per 10s).
@@ -140,6 +182,8 @@ class _DaemonManager:
             "enabled": self.enabled,
             "running": running,
             "pid": self.proc.pid if running else 0,
+            "layout": self.layout,
+            "thumb_ttl": int(self.thumb_ttl),
             "error": self.last_error,
         }
 
@@ -149,7 +193,8 @@ _manager = _DaemonManager()
 
 class Plugin:
     async def _main(self):
-        if _manager._load_pref():
+        _manager._load_settings()
+        if _manager.enabled:
             _manager.start()
         decky.logger.info("Alt+Tab Switcher backend ready.")
 
@@ -169,4 +214,16 @@ class Plugin:
             _manager.start()
         else:
             _manager.stop()
+        return _manager.status()
+
+    async def set_settings(self, layout: str, thumb_ttl: int):
+        if layout in ("list", "thumbs"):
+            _manager.layout = layout
+        try:
+            _manager.thumb_ttl = max(0, int(thumb_ttl))
+        except Exception:
+            pass
+        _manager._save_settings()
+        if _manager.enabled:
+            _manager.restart()
         return _manager.status()
