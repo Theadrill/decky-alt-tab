@@ -1056,9 +1056,12 @@ class Session:
         else:
             self.sel = 0
         self.palette = fetch_theme_palette()
-        # raise our window
-        set_baselayer([APPID] + self.saved)
+        # Paint BEFORE flipping the baselayer: gamescope may present
+        # the surface's previous frame first if the property change
+        # lands before our redraw (stale-palette flash on open).
         draw(self)
+        root.update()
+        set_baselayer([APPID] + self.saved)
         log('session start sticky=%s apps=%s sel=%d current=%s' % (sticky, self.apps, self.sel, self.current))
 
     def commit(self):
