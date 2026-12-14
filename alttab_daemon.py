@@ -336,6 +336,14 @@ def cdp_open_menu(which):
     if which == 'MAIN':
         expr = ("(()=>{const ms=%s; if(!ms||typeof ms.OpenMainMenu!=='function') return 'no-ms';"
                 "ms.OpenMainMenu(); return 'ok';})()" % ms)
+    elif which == 'HOME':
+        # Steam home screen (the INÍCIO page): navigate the main
+        # window instance to its Home route, like tapping INÍCIO in
+        # the Steam menu.
+        expr = ("(()=>{const m=window.SteamUIStore&&window.SteamUIStore.m_WindowStore&&window.SteamUIStore.m_WindowStore.MainWindowInstance;"
+                "const nav=m&&m.Navigator; if(!nav||typeof nav.Home!=='function') return 'no-nav';"
+                "try{nav.Home({});}catch(e){nav.Home({partnerEvent:{}});}"
+                "return 'ok';})()")
     else:
         expr = ("(()=>{const ms=%s; if(!ms) return 'no-ms';"
                 "if(typeof ms.OpenQuickAccessMenu==='function'){const tab=ms.m_eQuickAccessTab;"
@@ -405,8 +413,8 @@ def touch_worker(path):
                     if s['zone'] == 'MT':
                         if (sy - y0) >= TRAVEL_PX and abs(sx - x0) < 220:
                             s['fired'] = True
-                            log('touch menu gesture MT -> MAIN')
-                            ev_queue.put((dev.name, 'MENU_MAIN', 1))
+                            log('touch menu gesture MT -> HOME')
+                            ev_queue.put((dev.name, 'MENU_HOME', 1))
                     elif s['zone'] in ('ML', 'MR'):
                         horiz = (sx - x0) if s['zone'] == 'ML' else (x0 - sx)
                         if horiz >= TRAVEL_PX and abs(sy - y0) < 220:
@@ -1037,12 +1045,17 @@ def poll_events():
         while True:
             devname, name, val = ev_queue.get_nowait()
             # --- touch edge gestures for the Steam menus (CDP) ---
-            if name in ('MENU_MAIN', 'MENU_QA'):
+            if name in ('MENU_MAIN', 'MENU_QA', 'MENU_HOME'):
                 if val == 1 and session is None:
                     fa = focused_app()
-                    if fa not in (None, '769', APPID):
-                        threading.Thread(target=cdp_open_menu,
-                                         args=('MAIN' if name == 'MENU_MAIN' else 'QA',),
+                    # HOME is also allowed from 769 (e.g. menu open ->
+                    # jump straight to the home screen, like tapping
+                    # INÍCIO); MAIN/QA only fire from a running app.
+                    allowed = (fa not in (None, APPID)) if name == 'MENU_HOME' \
+                        else (fa not in (None, '769', APPID))
+                    if allowed:
+                        which = {'MENU_MAIN': 'MAIN', 'MENU_QA': 'QA', 'MENU_HOME': 'HOME'}[name]
+                        threading.Thread(target=cdp_open_menu, args=(which,),
                                          daemon=True).start()
                     else:
                         log('menu gesture ignored (focused=%s)' % fa)

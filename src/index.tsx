@@ -195,7 +195,7 @@ function Content() {
         <PanelSectionRow>
           <ToggleField
             label="Steam menu edge swipes"
-            description="Swipe from the middle of the left edge, or down from the top-center edge, opens the Steam menu; from the middle of the right edge opens Quick Access (Options). Uses the activation-area height above."
+            description="Swipe from the middle of the left edge opens the Steam menu; down from the top-center edge goes to the Steam home screen; from the middle of the right edge opens Quick Access (Options). Uses the activation-area height above."
             checked={menuGestures}
             disabled={!status?.enabled}
             onChange={(v) => void applySettings(layout, ttlValue, gesture, zoneValue, v)}

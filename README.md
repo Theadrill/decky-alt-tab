@@ -25,8 +25,8 @@ from the same mechanisms the Steam client itself uses:
   read-only and opens the switcher on an Android/iOS-style edge swipe
   (by default, swipe up from the bottom-center edge; selectable in the
   menu). It can also open the Steam menus themselves — swipe from the
-  middle of the left edge or down from the top-center edge for the
-  main (Steam) menu, from the middle
+  middle of the left edge for the main (Steam) menu, down from the
+  top-center edge for the Steam home screen, from the middle
   of the right edge for Quick Access — by calling the SteamUI
   `MenuStore` (`OpenMainMenu` / `OpenQuickAccessMenu`) over the local
   CDP endpoint, the same internal API the physical buttons use (no
