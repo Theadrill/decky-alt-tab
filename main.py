@@ -55,6 +55,7 @@ class _DaemonManager:
         self.gesture = "bottom"
         self.zone_px = 50
         self.menu_gestures = True
+        self.lang = "en"
         self.last_error = ""
         self._last_start = 0.0
 
@@ -70,7 +71,7 @@ class _DaemonManager:
         return os.path.join(self._settings_dir(), "settings.json")
 
     def _load_settings(self):
-        s = {"enabled": True, "layout": "thumbs", "thumb_ttl": 300, "gesture": "bottom", "zone_px": 50, "menu_gestures": True}
+        s = {"enabled": True, "layout": "thumbs", "thumb_ttl": 300, "gesture": "bottom", "zone_px": 50, "menu_gestures": True, "lang": "en"}
         try:
             with open(self._settings_path()) as f:
                 data = json.load(f)
@@ -95,6 +96,7 @@ class _DaemonManager:
         except Exception:
             self.zone_px = 50
         self.menu_gestures = bool(s["menu_gestures"])
+        self.lang = "pt" if str(s.get("lang", "en")).lower().startswith("pt") else "en"
         return s
 
     def _save_settings(self):
@@ -108,6 +110,7 @@ class _DaemonManager:
                         "gesture": self.gesture,
                         "zone_px": int(self.zone_px),
                         "menu_gestures": bool(self.menu_gestures),
+                        "lang": self.lang,
                     },
                     f,
                 )
@@ -170,6 +173,7 @@ class _DaemonManager:
         env["ALTTAB_GESTURE"] = self.gesture
         env["ALTTAB_ZONE_PX"] = str(int(self.zone_px))
         env["ALTTAB_MENU_GESTURES"] = "1" if self.menu_gestures else "0"
+        env["ALTTAB_LANG"] = self.lang
         env.setdefault("HOME", "/home/deck")
         xauth = "/home/deck/.Xauthority"
         if os.path.exists(xauth):
@@ -240,6 +244,7 @@ class _DaemonManager:
             "gesture": self.gesture,
             "zone_px": int(self.zone_px),
             "menu_gestures": bool(self.menu_gestures),
+            "lang": self.lang,
             "touch_ok": self._touch_ok(),
             "error": self.last_error,
         }
@@ -273,7 +278,7 @@ class Plugin:
             _manager.stop()
         return _manager.status()
 
-    async def set_settings(self, layout: str, thumb_ttl: int, gesture: str = "bottom", zone_px: int = 50, menu_gestures: bool = True):
+    async def set_settings(self, layout: str, thumb_ttl: int, gesture: str = "bottom", zone_px: int = 50, menu_gestures: bool = True, lang: str = "en"):
         if layout in ("list", "thumbs"):
             _manager.layout = layout
         try:
@@ -287,6 +292,7 @@ class Plugin:
         except Exception:
             pass
         _manager.menu_gestures = bool(menu_gestures)
+        _manager.lang = "pt" if str(lang).lower().startswith("pt") else "en"
         _manager._save_settings()
         if _manager.enabled:
             _manager.restart()

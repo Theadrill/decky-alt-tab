@@ -46,6 +46,17 @@ except Exception:
 # right-center -> Quick Access (Options) menu, invoked through the
 # SteamUI MenuStore via CDP (no virtual gamepad involved).
 MENU_GESTURES = os.environ.get('ALTTAB_MENU_GESTURES', '0') == '1'
+# UI language for the switcher window drawn by this daemon
+# (frontend reports the Steam client language via the backend).
+LANG = 'pt' if os.environ.get('ALTTAB_LANG', 'en').lower().startswith('pt') else 'en'
+STR = {
+    'en': {'title': 'Switch window', 'hint_alt': '  (release Alt to switch)',
+           'hint_sticky': '  (Enter confirms, Esc cancels)',
+           'hint_touch': '  (tap an app to switch)', 'empty': '(no windows)'},
+    'pt': {'title': 'Alternar janela', 'hint_alt': '  (solte o Alt para trocar)',
+           'hint_sticky': '  (Enter confirma, Esc cancela)',
+           'hint_touch': '  (toque em um app para trocar)', 'empty': '(nenhuma janela)'},
+}[LANG]
 
 logf = open(LOG_PATH, 'a', buffering=1)
 def log(*a):
@@ -917,6 +928,7 @@ meta_other = False
 
 NAME_FONT = tkfont.Font(family='Sans', size=22)
 NAME_FONT16 = tkfont.Font(family='Sans', size=16)
+TITLE_FONT = tkfont.Font(family='Sans', size=22, weight='bold')
 ROW_RECTS = []
 
 def fit_text(text, max_w, font=None):
@@ -929,12 +941,21 @@ def fit_text(text, max_w, font=None):
         text = text[:-1]
     return text + ell
 
+def draw_title_text(sess, max_w):
+    hint = STR['hint_touch'] if sess.via_touch else (STR['hint_sticky'] if sess.sticky else STR['hint_alt'])
+    full = STR['title'] + hint
+    if TITLE_FONT.measure(full) <= max_w:
+        return full
+    if TITLE_FONT.measure(STR['title']) <= max_w:
+        return STR['title']
+    return fit_text(STR['title'], max_w, TITLE_FONT)
+
 def draw(sess):
     ROW_RECTS.clear()
     cv.delete('all')
     cv.create_rectangle(0, 0, 1280, 800, fill='#101216')
     if not sess.apps:
-        cv.create_text(640, 400, text='(nenhuma janela)', fill='#8a90a3', font=('Sans', 24))
+        cv.create_text(640, 400, text=STR['empty'], fill='#8a90a3', font=('Sans', 24))
         root.update_idletasks()
         return
     if LAYOUT != 'thumbs':
@@ -944,8 +965,7 @@ def draw(sess):
         panel_h = 90 + n * row_h + 30
         y0 = (800 - panel_h) // 2
         cv.create_rectangle(240, y0, 1040, y0 + panel_h, fill='#23262f', outline='#4a5064', width=3)
-        title = 'Alternar janela' + ('  (toque em um app para trocar)' if sess.via_touch else ('  (Enter confirma, Esc cancela)' if sess.sticky else '  (solte o Alt para trocar)'))
-        cv.create_text(640, y0 + 45, text=title, fill='#e8eaf0', font=('Sans', 22, 'bold'))
+        cv.create_text(640, y0 + 45, text=draw_title_text(sess, 768), fill='#e8eaf0', font=TITLE_FONT)
         for i, appid in enumerate(sess.apps):
             y = y0 + 90 + i * row_h
             name = sess.names.get(appid, 'App ' + appid)
@@ -975,8 +995,7 @@ def draw(sess):
     px = (1280 - panel_w) // 2
     py = (800 - panel_h) // 2
     cv.create_rectangle(px, py, px + panel_w, py + panel_h, fill='#23262f', outline='#4a5064', width=3)
-    title = 'Alternar janela' + ('  (toque em um app para trocar)' if sess.via_touch else ('  (Enter confirma, Esc cancela)' if sess.sticky else '  (solte o Alt para trocar)'))
-    cv.create_text(640, py + 32, text=title, fill='#e8eaf0', font=('Sans', 22, 'bold'))
+    cv.create_text(640, py + 32, text=draw_title_text(sess, panel_w - 24), fill='#e8eaf0', font=TITLE_FONT)
     for i, appid in enumerate(sess.apps):
         r, c = divmod(i, cols)
         cx = px + 16 + c * (CARD_W + GAP)

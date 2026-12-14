@@ -12,13 +12,90 @@ interface Status {
   gesture: string;
   zone_px: number;
   menu_gestures: boolean;
+  lang: string;
   touch_ok: boolean;
   error: string;
 }
 
 const getStatus = callable<[], Status>("get_status");
 const setEnabled = callable<[enabled: boolean], Status>("set_enabled");
-const setSettings = callable<[layout: string, thumb_ttl: number, gesture: string, zone_px: number, menu_gestures: boolean], Status>("set_settings");
+const setSettings = callable<[layout: string, thumb_ttl: number, gesture: string, zone_px: number, menu_gestures: boolean, lang: string], Status>("set_settings");
+
+// Locale: en-US (default) or pt-BR, from the Steam client's language
+// as seen by the SharedJSContext (navigator.language, e.g. "pt-BR").
+type Locale = "en" | "pt";
+function detectLocale(): Locale {
+  try {
+    return (navigator.language || "").toLowerCase().startsWith("pt") ? "pt" : "en";
+  } catch {
+    return "en";
+  }
+}
+
+const STR = {
+  en: {
+    sectionGestures: "Touch gestures",
+    enableLabel: "Enable Alt+Tab switcher",
+    enableDesc:
+      "Windows-style Alt+Tab with live thumbnails in Game Mode: hold Alt, Tab to cycle, release to switch. Super opens the switcher too (Enter confirms, Esc cancels). The touch gestures below can open it as well. Physical keyboard required for Alt+Tab.",
+    layout: "Layout",
+    thumbs: "Thumbnails",
+    list: "List",
+    photoTimer: "Photo timer per app",
+    photoTimerDesc: "Seconds before re-taking an app's thumbnail (Thumbnails mode only). 0 = retake every time.",
+    loading: "Loading backend status…",
+    disabled: "Disabled",
+    running: (pid: number) => `Running (PID ${pid})`,
+    touchWarn: " — touch gestures unavailable (udev rule missing, see README)",
+    notRunning: "Enabled but daemon not running",
+    lastError: (e: string) => ` (last error: ${e})`,
+    dashError: (e: string) => ` — ${e}`,
+    switcherGesture: "Switcher gesture",
+    switcherGestureDesc:
+      "Swipe up from the bottom edge (like Android/iOS home) opens the switcher; tap an app to switch, tap outside to cancel. Needs the one-time udev rule from the README.",
+    optBottom: "Swipe up (bottom edge)",
+    optTop: "Swipe down (top edge)",
+    optCornerSwipe: "Swipe from a corner",
+    optCornerTap: "Tap a corner",
+    off: "Off",
+    areaHeight: "Activation area height",
+    areaHeightDesc: "Height in pixels of the edge/corner area where gestures start. Bigger = easier to trigger.",
+    menuSwipes: "Steam menu edge swipes",
+    menuSwipesDesc:
+      "Swipe from the middle of the left edge opens the Steam menu; down from the top-center edge goes to the Steam home screen; from the middle of the right edge opens Quick Access (Options). Uses the activation-area height above.",
+  },
+  pt: {
+    sectionGestures: "Gestos de toque",
+    enableLabel: "Ativar o Alt+Tab Switcher",
+    enableDesc:
+      "Alt+Tab estilo Windows com miniaturas ao vivo no Modo Jogo: segure o Alt, Tab para alternar, solte o Alt para trocar. O Super também abre o switcher (Enter confirma, Esc cancela). Os gestos de toque abaixo também podem abri-lo. Teclado físico necessário para o Alt+Tab.",
+    layout: "Layout",
+    thumbs: "Miniaturas",
+    list: "Lista",
+    photoTimer: "Timer da foto por app",
+    photoTimerDesc: "Segundos até tirar uma nova foto do app (só no modo Miniaturas). 0 = tirar toda vez.",
+    loading: "Carregando status do backend…",
+    disabled: "Desativado",
+    running: (pid: number) => `Rodando (PID ${pid})`,
+    touchWarn: " — gestos de toque indisponíveis (faltando a regra udev, veja o README)",
+    notRunning: "Ativado, mas o daemon não está rodando",
+    lastError: (e: string) => ` (último erro: ${e})`,
+    dashError: (e: string) => ` — ${e}`,
+    switcherGesture: "Gesto do switcher",
+    switcherGestureDesc:
+      "Arrastar da borda inferior pra cima (como o gesto de início do Android/iOS) abre o switcher; toque em um app para trocar, toque fora para cancelar. Precisa da regra udev única do README.",
+    optBottom: "Arrastar pra cima (borda inferior)",
+    optTop: "Arrastar pra baixo (borda superior)",
+    optCornerSwipe: "Arrastar de um canto",
+    optCornerTap: "Tocar em um canto",
+    off: "Desligado",
+    areaHeight: "Altura da área de acionamento",
+    areaHeightDesc: "Altura em pixels da área de borda/canto onde os gestos nascem. Maior = mais fácil de acionar.",
+    menuSwipes: "Gestos de borda pros menus Steam",
+    menuSwipesDesc:
+      "Arrastar do meio da borda esquerda abre o menu Steam; de cima do centro pra baixo vai pra tela inicial da Steam; do meio da borda direita abre o Acesso Rápido (Opções). Usa a altura da área acima.",
+  },
+} as const;
 
 // Menu layout: first section = everything about the switcher itself,
 // second section = everything about touch gestures (switcher summon
@@ -30,27 +107,37 @@ const setSettings = callable<[layout: string, thumb_ttl: number, gesture: string
 // menus through the SteamUI MenuStore over CDP. This frontend only
 // exposes the settings.
 function Content() {
+  const t = STR[detectLocale()];
+  const loc = detectLocale();
   const [status, setStatus] = useState<Status | null>(null);
   const [ttlLocal, setTtlLocal] = useState<number | null>(null);
   const ttlTimer = useRef<number | null>(null);
   const [zoneLocal, setZoneLocal] = useState<number | null>(null);
   const zoneTimer = useRef<number | null>(null);
+  const langSynced = useRef(false);
 
   useEffect(() => {
     let alive = true;
     const poll = async () => {
       try {
-        const s = await getStatus();
+        let s = await getStatus();
+        // One-time language sync: if the daemon UI language differs
+        // from the client language, re-apply settings once (this
+        // restarts the daemon with the right ALTTAB_LANG).
+        if (!langSynced.current && s.lang !== loc) {
+          langSynced.current = true;
+          s = await setSettings(s.layout, s.thumb_ttl, s.gesture, s.zone_px, s.menu_gestures, loc);
+        }
         if (alive) setStatus(s);
       } catch {}
     };
-    poll();
+    void poll();
     const id = window.setInterval(poll, 2000);
     return () => {
       alive = false;
       window.clearInterval(id);
     };
-  }, []);
+  }, [loc]);
 
   const onToggle = async (v: boolean) => {
     try {
@@ -60,7 +147,7 @@ function Content() {
 
   const applySettings = async (layout: string, ttl: number, gesture: string, zone: number, menus: boolean) => {
     try {
-      const s = await setSettings(layout, ttl, gesture, zone, menus);
+      const s = await setSettings(layout, ttl, gesture, zone, menus, loc);
       setStatus(s);
       return s;
     } catch {
@@ -115,19 +202,14 @@ function Content() {
     <>
       <PanelSection title="Alt+Tab Switcher">
         <PanelSectionRow>
-          <ToggleField
-            label="Enable Alt+Tab switcher"
-            description="Windows-style Alt+Tab with live thumbnails in Game Mode: hold Alt, Tab to cycle, release to switch. Super opens the switcher too (Enter confirms, Esc cancels). The touch gestures below can open it as well. Physical keyboard required for Alt+Tab."
-            checked={!!status?.enabled}
-            onChange={onToggle}
-          />
+          <ToggleField label={t.enableLabel} description={t.enableDesc} checked={!!status?.enabled} onChange={onToggle} />
         </PanelSectionRow>
         <PanelSectionRow>
           <DropdownItem
-            label="Layout"
+            label={t.layout}
             rgOptions={[
-              { data: "thumbs", label: "Thumbnails" },
-              { data: "list", label: "List" },
+              { data: "thumbs", label: t.thumbs },
+              { data: "list", label: t.list },
             ]}
             selectedOption={layout}
             disabled={!status?.enabled}
@@ -136,8 +218,8 @@ function Content() {
         </PanelSectionRow>
         <PanelSectionRow>
           <SliderField
-            label="Photo timer per app"
-            description="Seconds before re-taking an app's thumbnail (Thumbnails mode only). 0 = retake every time."
+            label={t.photoTimer}
+            description={t.photoTimerDesc}
             value={ttlValue}
             min={0}
             max={900}
@@ -150,29 +232,27 @@ function Content() {
         <PanelSectionRow>
           <div style={{ opacity: 0.7, fontSize: "0.85em" }}>
             {!status
-              ? "Loading backend status…"
+              ? t.loading
               : !status.enabled
-                ? "Disabled" + (status.error ? ` (last error: ${status.error})` : "")
+                ? t.disabled + (status.error ? t.lastError(status.error) : "")
                 : status.running
-                  ? `Running (PID ${status.pid})` +
-                    ((status.gesture !== "off" || status.menu_gestures) && !status.touch_ok
-                      ? " — touch gestures unavailable (udev rule missing, see README)"
-                      : "")
-                  : "Enabled but daemon not running" + (status.error ? ` — ${status.error}` : "")}
+                  ? t.running(status.pid) +
+                    ((status.gesture !== "off" || status.menu_gestures) && !status.touch_ok ? t.touchWarn : "")
+                  : t.notRunning + (status.error ? t.dashError(status.error) : "")}
           </div>
         </PanelSectionRow>
       </PanelSection>
-      <PanelSection title="Touch gestures">
+      <PanelSection title={t.sectionGestures}>
         <PanelSectionRow>
           <DropdownItem
-            label="Switcher gesture"
-            description="Swipe up from the bottom edge (like Android/iOS home) opens the switcher; tap an app to switch, tap outside to cancel. Needs the one-time udev rule from the README."
+            label={t.switcherGesture}
+            description={t.switcherGestureDesc}
             rgOptions={[
-              { data: "bottom", label: "Swipe up (bottom edge)" },
-              { data: "top", label: "Swipe down (top edge)" },
-              { data: "corners-swipe", label: "Swipe from a corner" },
-              { data: "corners-tap", label: "Tap a corner" },
-              { data: "off", label: "Off" },
+              { data: "bottom", label: t.optBottom },
+              { data: "top", label: t.optTop },
+              { data: "corners-swipe", label: t.optCornerSwipe },
+              { data: "corners-tap", label: t.optCornerTap },
+              { data: "off", label: t.off },
             ]}
             selectedOption={gesture}
             disabled={!status?.enabled}
@@ -181,8 +261,8 @@ function Content() {
         </PanelSectionRow>
         <PanelSectionRow>
           <SliderField
-            label="Activation area height"
-            description="Height in pixels of the edge/corner area where gestures start. Bigger = easier to trigger."
+            label={t.areaHeight}
+            description={t.areaHeightDesc}
             value={zoneValue}
             min={40}
             max={260}
@@ -194,8 +274,8 @@ function Content() {
         </PanelSectionRow>
         <PanelSectionRow>
           <ToggleField
-            label="Steam menu edge swipes"
-            description="Swipe from the middle of the left edge opens the Steam menu; down from the top-center edge goes to the Steam home screen; from the middle of the right edge opens Quick Access (Options). Uses the activation-area height above."
+            label={t.menuSwipes}
+            description={t.menuSwipesDesc}
             checked={menuGestures}
             disabled={!status?.enabled}
             onChange={(v) => void applySettings(layout, ttlValue, gesture, zoneValue, v)}

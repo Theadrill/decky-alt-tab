@@ -5,7 +5,7 @@
   "api_version": 1,
   "publish": {
     "tags": ["alt-tab", "window", "keyboard", "desktop"],
-    "description": "Windows-style Alt+Tab window switcher with live thumbnails for Game Mode. Hold Alt, Tab to cycle, release to switch; Super opens the switcher too. Physical keyboard required.",
+    "description": "Windows-style Alt+Tab window switcher with live thumbnails for Game Mode. Hold Alt, Tab to cycle, release to switch; Super opens the switcher too, and touch edge gestures can open the switcher and the Steam menus. Physical keyboard required for Alt+Tab.",
     "image": "https://opengraph.githubassets.com/1/Theadrill/decky-alt-tab"
   }
 }

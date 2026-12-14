@@ -6,6 +6,12 @@ support. Hold **Alt**, press **Tab** to cycle, release **Alt** to switch.
 Tapping **Super** opens the same switcher in sticky mode (Enter confirms,
 Esc cancels). A physical keyboard is required.
 
+## Screenshots
+
+![Alt+Tab switcher, thumbnails layout](docs/screenshots/switcher-thumbs.png)
+
+![Alt+Tab switcher, list layout](docs/screenshots/switcher-list.png)
+
 ## How it works
 
 Game Mode has no global window-switching API, so the switcher is built
@@ -68,6 +74,15 @@ previous baselayer order.
   re-captured after expiry. Some fullscreen games may not be capturable
   and fall back to their icon.
 - Switching rides on gamescope's fade transitions (~200 ms each way).
+- Touch gestures are listen-only, so the start of a gesture (touch
+  down plus the first ~20 px of travel) still reaches the running app
+  until the overlay opens; apps with their own edge-swipe actions
+  (e.g. a browser's swipe history navigation) may also react — disable
+  those in the app if unwanted.
+- The Steam-menu edge gestures call the SteamUI `MenuStore` over the
+  client's local CDP endpoint (an internal API). If Valve changes it
+  in a Steam update, those gestures may stop working; Alt+Tab and the
+  switcher gestures are unaffected.
 
 ## Roadmap
 
