@@ -12,6 +12,7 @@ interface Status {
   gesture: string;
   zone_px: number;
   menu_gestures: boolean;
+  footer: boolean;
   lang: string;
   touch_ok: boolean;
   error: string;
@@ -19,7 +20,7 @@ interface Status {
 
 const getStatus = callable<[], Status>("get_status");
 const setEnabled = callable<[enabled: boolean], Status>("set_enabled");
-const setSettings = callable<[layout: string, thumb_ttl: number, gesture: string, zone_px: number, menu_gestures: boolean, lang: string], Status>("set_settings");
+const setSettings = callable<[layout: string, thumb_ttl: number, gesture: string, zone_px: number, menu_gestures: boolean, lang: string, footer: boolean], Status>("set_settings");
 
 // Locale: en-US (default) or pt-BR, from the Steam client's language
 // as seen by the SharedJSContext (navigator.language, e.g. "pt-BR").
@@ -43,6 +44,8 @@ const STR = {
     list: "List",
     photoTimer: "Photo timer per app",
     photoTimerDesc: "Seconds before re-taking an app's thumbnail (Thumbnails mode only). 0 = retake every time.",
+    footerLabel: "Info bar (date, time, battery)",
+    footerDesc: "Shows a bar at the bottom of the switcher panel with the current date/time and the battery level.",
     loading: "Loading backend status…",
     disabled: "Disabled",
     running: (pid: number) => `Running (PID ${pid})`,
@@ -74,6 +77,8 @@ const STR = {
     list: "Lista",
     photoTimer: "Timer da foto por app",
     photoTimerDesc: "Segundos até tirar uma nova foto do app (só no modo Miniaturas). 0 = tirar toda vez.",
+    footerLabel: "Barra de informações (data, hora, bateria)",
+    footerDesc: "Mostra uma barra na parte inferior do painel do switcher com a data/hora atual e o nível de bateria.",
     loading: "Carregando status do backend…",
     disabled: "Desativado",
     running: (pid: number) => `Rodando (PID ${pid})`,
@@ -126,7 +131,7 @@ function Content() {
         // restarts the daemon with the right ALTTAB_LANG).
         if (!langSynced.current && s.lang !== loc) {
           langSynced.current = true;
-          s = await setSettings(s.layout, s.thumb_ttl, s.gesture, s.zone_px, s.menu_gestures, loc);
+          s = await setSettings(s.layout, s.thumb_ttl, s.gesture, s.zone_px, s.menu_gestures, loc, s.footer ?? true);
         }
         if (alive) setStatus(s);
       } catch {}
@@ -145,9 +150,9 @@ function Content() {
     } catch {}
   };
 
-  const applySettings = async (layout: string, ttl: number, gesture: string, zone: number, menus: boolean) => {
+  const applySettings = async (layout: string, ttl: number, gesture: string, zone: number, menus: boolean, footer: boolean) => {
     try {
-      const s = await setSettings(layout, ttl, gesture, zone, menus, loc);
+      const s = await setSettings(layout, ttl, gesture, zone, menus, loc, footer);
       setStatus(s);
       return s;
     } catch {
@@ -169,6 +174,7 @@ function Content() {
           status?.gesture ?? "bottom",
           status?.zone_px ?? 50,
           status?.menu_gestures ?? true,
+          status?.footer ?? true,
         );
         setTtlLocal(null);
       })();
@@ -186,6 +192,7 @@ function Content() {
           status?.gesture ?? "bottom",
           v,
           status?.menu_gestures ?? true,
+          status?.footer ?? true,
         );
         setZoneLocal(null);
       })();
@@ -195,6 +202,7 @@ function Content() {
   const layout = status?.layout ?? "thumbs";
   const gesture = status?.gesture ?? "bottom";
   const menuGestures = status?.menu_gestures ?? true;
+  const footerOn = status?.footer ?? true;
   const ttlValue = ttlLocal ?? status?.thumb_ttl ?? 300;
   const zoneValue = zoneLocal ?? status?.zone_px ?? 50;
 
@@ -213,7 +221,7 @@ function Content() {
             ]}
             selectedOption={layout}
             disabled={!status?.enabled}
-            onChange={(o) => void applySettings(o.data as string, status?.thumb_ttl ?? 300, gesture, zoneValue, menuGestures)}
+            onChange={(o) => void applySettings(o.data as string, status?.thumb_ttl ?? 300, gesture, zoneValue, menuGestures, footerOn)}
           />
         </PanelSectionRow>
         <PanelSectionRow>
@@ -227,6 +235,15 @@ function Content() {
             showValue={true}
             disabled={!status?.enabled || layout !== "thumbs"}
             onChange={onTtlChange}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ToggleField
+            label={t.footerLabel}
+            description={t.footerDesc}
+            checked={footerOn}
+            disabled={!status?.enabled}
+            onChange={(v) => void applySettings(layout, ttlValue, gesture, zoneValue, menuGestures, v)}
           />
         </PanelSectionRow>
         <PanelSectionRow>
@@ -256,7 +273,7 @@ function Content() {
             ]}
             selectedOption={gesture}
             disabled={!status?.enabled}
-            onChange={(o) => void applySettings(layout, status?.thumb_ttl ?? 300, o.data as string, zoneValue, menuGestures)}
+            onChange={(o) => void applySettings(layout, status?.thumb_ttl ?? 300, o.data as string, zoneValue, menuGestures, footerOn)}
           />
         </PanelSectionRow>
         <PanelSectionRow>
@@ -278,7 +295,7 @@ function Content() {
             description={t.menuSwipesDesc}
             checked={menuGestures}
             disabled={!status?.enabled}
-            onChange={(v) => void applySettings(layout, ttlValue, gesture, zoneValue, v)}
+            onChange={(v) => void applySettings(layout, ttlValue, gesture, zoneValue, v, footerOn)}
           />
         </PanelSectionRow>
       </PanelSection>

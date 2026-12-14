@@ -73,6 +73,13 @@ of the system python3 (which ships evdev/tkinter/PyGObject). Disabling
 the plugin terminates the daemon, whose cleanup handler restores the
 previous baselayer order.
 
+The bottom of the switcher panel shows an info bar: the current
+date/time on the left and the battery level (read from
+`/sys/class/power_supply/BAT*`) on the right, both following the same
+theme palette. It can be turned off in the plugin menu ("Info bar").
+While a session stays open, the bar refreshes when the minute
+changes.
+
 ## Limitations
 
 - Game Mode only; a physical keyboard is required for Alt+Tab.
@@ -95,9 +102,12 @@ previous baselayer order.
 
 ## Roadmap
 
-- Nothing here right now — the touch edge gesture (bottom/top edge
-  swipe, corner swipe/tap, selectable in the menu) is implemented;
-  see "How it works" for the one-time udev rule it needs.
+- More info-bar widgets, one at a time: volume, Bluetooth and
+  Wi-Fi indicators next to the battery (idea noted; the bar's
+  date/time + battery widgets are implemented).
+- The touch edge gesture (bottom/top edge swipe, corner swipe/tap,
+  selectable in the menu) is implemented; see "How it works" for
+  the one-time udev rule it needs.
 
 ## Credits
 

@@ -42,7 +42,9 @@ import decky
 #               MenuStore over CDP (see alttab_daemon.cdp_open_menu).
 #               Needs read access to the FTS3528 evdev node (see the
 #               udev rule in the repo README); without it the daemon
-#               logs the failure and the gesture simply stays inert.
+#               logs the failure and the gesture simply stays inert;
+#  - footer:    info bar at the bottom of the switcher panel
+#               (current date/time + battery level).
 # Changing layout/ttl/gesture restarts the daemon with the new env vars.
 
 
@@ -55,6 +57,7 @@ class _DaemonManager:
         self.gesture = "bottom"
         self.zone_px = 50
         self.menu_gestures = True
+        self.footer = True
         self.lang = "en"
         self.last_error = ""
         self._last_start = 0.0
@@ -71,7 +74,7 @@ class _DaemonManager:
         return os.path.join(self._settings_dir(), "settings.json")
 
     def _load_settings(self):
-        s = {"enabled": True, "layout": "thumbs", "thumb_ttl": 300, "gesture": "bottom", "zone_px": 50, "menu_gestures": True, "lang": "en"}
+        s = {"enabled": True, "layout": "thumbs", "thumb_ttl": 300, "gesture": "bottom", "zone_px": 50, "menu_gestures": True, "footer": True, "lang": "en"}
         try:
             with open(self._settings_path()) as f:
                 data = json.load(f)
@@ -96,6 +99,7 @@ class _DaemonManager:
         except Exception:
             self.zone_px = 50
         self.menu_gestures = bool(s["menu_gestures"])
+        self.footer = bool(s["footer"])
         self.lang = "pt" if str(s.get("lang", "en")).lower().startswith("pt") else "en"
         return s
 
@@ -110,6 +114,7 @@ class _DaemonManager:
                         "gesture": self.gesture,
                         "zone_px": int(self.zone_px),
                         "menu_gestures": bool(self.menu_gestures),
+                        "footer": bool(self.footer),
                         "lang": self.lang,
                     },
                     f,
@@ -173,6 +178,7 @@ class _DaemonManager:
         env["ALTTAB_GESTURE"] = self.gesture
         env["ALTTAB_ZONE_PX"] = str(int(self.zone_px))
         env["ALTTAB_MENU_GESTURES"] = "1" if self.menu_gestures else "0"
+        env["ALTTAB_FOOTER"] = "1" if self.footer else "0"
         env["ALTTAB_LANG"] = self.lang
         env.setdefault("HOME", "/home/deck")
         xauth = "/home/deck/.Xauthority"
@@ -193,13 +199,14 @@ class _DaemonManager:
             self._last_start = time.time()
             self._save_settings()
             decky.logger.info(
-                "Alt+Tab Switcher daemon started (pid %s, layout=%s ttl=%s gesture=%s zone=%s menus=%s)",
+                "Alt+Tab Switcher daemon started (pid %s, layout=%s ttl=%s gesture=%s zone=%s menus=%s footer=%s)",
                 self.proc.pid,
                 self.layout,
                 self.thumb_ttl,
                 self.gesture,
                 self.zone_px,
                 self.menu_gestures,
+                self.footer,
             )
         except Exception as e:
             self.last_error = str(e)
@@ -244,6 +251,7 @@ class _DaemonManager:
             "gesture": self.gesture,
             "zone_px": int(self.zone_px),
             "menu_gestures": bool(self.menu_gestures),
+            "footer": bool(self.footer),
             "lang": self.lang,
             "touch_ok": self._touch_ok(),
             "error": self.last_error,
@@ -278,7 +286,7 @@ class Plugin:
             _manager.stop()
         return _manager.status()
 
-    async def set_settings(self, layout: str, thumb_ttl: int, gesture: str = "bottom", zone_px: int = 50, menu_gestures: bool = True, lang: str = "en"):
+    async def set_settings(self, layout: str, thumb_ttl: int, gesture: str = "bottom", zone_px: int = 50, menu_gestures: bool = True, lang: str = "en", footer: bool = True):
         if layout in ("list", "thumbs"):
             _manager.layout = layout
         try:
@@ -292,6 +300,7 @@ class Plugin:
         except Exception:
             pass
         _manager.menu_gestures = bool(menu_gestures)
+        _manager.footer = bool(footer)
         _manager.lang = "pt" if str(lang).lower().startswith("pt") else "en"
         _manager._save_settings()
         if _manager.enabled:

@@ -50,13 +50,25 @@ MENU_GESTURES = os.environ.get('ALTTAB_MENU_GESTURES', '0') == '1'
 # UI language for the switcher window drawn by this daemon
 # (frontend reports the Steam client language via the backend).
 LANG = 'pt' if os.environ.get('ALTTAB_LANG', 'en').lower().startswith('pt') else 'en'
+# Info footer ("widget bar") at the bottom of the switcher panel:
+# date/time on the left, battery level on the right.
+FOOTER = os.environ.get('ALTTAB_FOOTER', '1') == '1'
+FOOTER_H = 40
 STR = {
     'en': {'title': 'Switch window', 'hint_alt': '  (release Alt to switch)',
            'hint_sticky': '  (Enter confirms, Esc cancels)',
-           'hint_touch': '  (tap an app to switch)', 'empty': '(no windows)'},
+           'hint_touch': '  (tap an app to switch)', 'empty': '(no windows)',
+           'charging': 'Charging', 'full': 'Full',
+           'wd': ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'],
+           'mon': ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+                   'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']},
     'pt': {'title': 'Alternar janela', 'hint_alt': '  (solte o Alt para trocar)',
            'hint_sticky': '  (Enter confirma, Esc cancela)',
-           'hint_touch': '  (toque em um app para trocar)', 'empty': '(nenhuma janela)'},
+           'hint_touch': '  (toque em um app para trocar)', 'empty': '(nenhuma janela)',
+           'charging': 'Carregando', 'full': 'Cheio',
+           'wd': ['seg', 'ter', 'qua', 'qui', 'sex', 'sáb', 'dom'],
+           'mon': ['jan', 'fev', 'mar', 'abr', 'mai', 'jun',
+                   'jul', 'ago', 'set', 'out', 'nov', 'dez']},
 }[LANG]
 
 logf = open(LOG_PATH, 'a', buffering=1)
@@ -1109,10 +1121,12 @@ alt_devices = set()
 shift_devices = set()
 meta_down_at = None
 meta_other = False
+_footer_stamp = None
 
 NAME_FONT = tkfont.Font(family='Sans', size=22)
 NAME_FONT16 = tkfont.Font(family='Sans', size=16)
 TITLE_FONT = tkfont.Font(family='Sans', size=22, weight='bold')
+FOOTER_FONT = tkfont.Font(family='Sans', size=16)
 ROW_RECTS = []
 
 def fit_text(text, max_w, font=None):
@@ -1124,6 +1138,56 @@ def fit_text(text, max_w, font=None):
     while text and font.measure(text + ell) > max_w:
         text = text[:-1]
     return text + ell
+
+def read_battery():
+    """(percent, status) from the first /sys/class/power_supply/BAT*
+    battery (BAT1 on the Steam Deck), or None."""
+    for cap in sorted(glob.glob('/sys/class/power_supply/BAT*/capacity')):
+        try:
+            pct = max(0, min(100, int(open(cap).read().strip())))
+            status = open(os.path.join(os.path.dirname(cap), 'status')).read().strip()
+            return pct, status
+        except Exception:
+            continue
+    return None
+
+def footer_clock_text():
+    now = time.localtime()
+    return '%s, %02d %s %d · %02d:%02d' % (
+        STR['wd'][now.tm_wday], now.tm_mday, STR['mon'][now.tm_mon - 1],
+        now.tm_year, now.tm_hour, now.tm_min)
+
+def draw_footer(px0, px1, panel_bottom, P):
+    """Info bar strip at the bottom of the panel (date/time left,
+    battery right), inset so the panel outline stays visible.
+    Future widgets (volume, Bluetooth, Wi-Fi indicators) can be
+    added to the right group next to the battery — intentionally
+    not implemented yet; widgets come one at a time."""
+    global _footer_stamp
+    _footer_stamp = time.strftime('%Y%m%d%H%M')
+    fy0 = panel_bottom - FOOTER_H
+    fy = fy0 + FOOTER_H // 2
+    cv.create_rectangle(px0 + 3, fy0, px1 - 3, panel_bottom - 3, fill=P['card'], outline='')
+    cv.create_line(px0 + 3, fy0, px1 - 3, fy0, fill=P['card_edge'], width=2)
+    cv.create_text(px0 + 24, fy, text=footer_clock_text(), fill=P['text_muted'], font=FOOTER_FONT, anchor='w')
+    bat = read_battery()
+    if bat:
+        pct, status = bat
+        bw, bh = 36, 18
+        bx1, bx0 = px1 - 24, px1 - 24 - bw
+        by0, by1 = fy - bh // 2, fy + bh // 2
+        fill = P['accent'] if status == 'Charging' else P['text_name']
+        cv.create_rectangle(bx0, by0, bx0 + bw, by1, outline=P['text_muted'], width=2)
+        inner = max(0, round((bw - 6) * pct / 100))
+        if inner > 0:
+            cv.create_rectangle(bx0 + 3, by0 + 3, bx0 + 3 + inner, by1 - 3, fill=fill, outline='')
+        cv.create_rectangle(bx1 + 1, fy - 5, bx1 + 5, fy + 5, fill=P['text_muted'], outline='')
+        pct_text = '%d%%' % pct
+        cv.create_text(bx0 - 10, fy, text=pct_text, fill=P['text_name'], font=FOOTER_FONT, anchor='e')
+        stext = STR['charging'] if status == 'Charging' else (STR['full'] if status == 'Full' else '')
+        if stext:
+            sx = bx0 - 10 - FOOTER_FONT.measure(pct_text) - 14
+            cv.create_text(sx, fy, text=stext, fill=P['text_muted'], font=FOOTER_FONT, anchor='e')
 
 def draw_title_text(sess, max_w):
     hint = STR['hint_touch'] if sess.via_touch else (STR['hint_sticky'] if sess.sticky else STR['hint_alt'])
@@ -1147,7 +1211,7 @@ def draw(sess):
         # List layout: icon + name rows (no thumbnail captures).
         n = len(sess.apps)
         row_h = 52
-        panel_h = 104 + n * row_h + 30
+        panel_h = 104 + n * row_h + 30 + (FOOTER_H if FOOTER else 0)
         y0 = (800 - panel_h) // 2
         cv.create_rectangle(240, y0, 1040, y0 + panel_h, fill=P['panel'], outline=P['panel_edge'], width=3)
         cv.create_text(640, y0 + 45, text=draw_title_text(sess, 768), fill=P['text_title'], font=TITLE_FONT)
@@ -1169,6 +1233,8 @@ def draw(sess):
                 label = fit_text(marker + name, 1020 - tx - 12)
             ROW_RECTS.append((260, y - 26, 1020, y + 26, i))
             cv.create_text(tx, y, text=label, fill=fg, font=('Sans', 22), anchor='w')
+        if FOOTER:
+            draw_footer(240, 1040, y0 + panel_h, P)
         root.update_idletasks()
         return
     n = len(sess.apps)
@@ -1176,7 +1242,7 @@ def draw(sess):
     cols = max(1, min(n, 5))
     rows = (n + cols - 1) // cols
     panel_w = cols * CARD_W + (cols - 1) * GAP + 32
-    panel_h = 64 + rows * (CARD_H + GAP) - GAP + 18
+    panel_h = 64 + rows * (CARD_H + GAP) - GAP + 18 + (FOOTER_H if FOOTER else 0)
     px = (1280 - panel_w) // 2
     py = (800 - panel_h) // 2
     cv.create_rectangle(px, py, px + panel_w, py + panel_h, fill=P['panel'], outline=P['panel_edge'], width=3)
@@ -1216,6 +1282,8 @@ def draw(sess):
             label = fit_text(name, CARD_W - 20, NAME_FONT16)
             cv.create_text(cx + CARD_W // 2, label_y, text=label,
                            fill=fg, font=('Sans', 16), anchor='center')
+    if FOOTER:
+        draw_footer(px, px + panel_w, py + panel_h, P)
     root.update_idletasks()
 
 def end_session(commit):
@@ -1244,7 +1312,7 @@ def on_canvas_click(event):
 cv.bind('<Button-1>', on_canvas_click)
 
 def poll_events():
-    global session, alt_down, shift_down, meta_down_at, meta_other
+    global session, alt_down, shift_down, meta_down_at, meta_other, _footer_stamp
     try:
         while True:
             devname, name, val = ev_queue.get_nowait()
@@ -1333,6 +1401,11 @@ def poll_events():
                 session = Session(sticky=False)
     except queue.Empty:
         pass
+    # Keep the info footer fresh while a session stays open (the
+    # clock/battery otherwise only update on navigation redraws).
+    if session is not None and FOOTER and session.apps:
+        if time.strftime('%Y%m%d%H%M') != _footer_stamp:
+            draw(session)
     root.after(25, poll_events)
 
 def cleanup(*_):
