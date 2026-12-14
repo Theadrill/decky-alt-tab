@@ -10,13 +10,14 @@ interface Status {
   layout: string;
   thumb_ttl: number;
   gesture: string;
+  gesture_px: number;
   touch_ok: boolean;
   error: string;
 }
 
 const getStatus = callable<[], Status>("get_status");
 const setEnabled = callable<[enabled: boolean], Status>("set_enabled");
-const setSettings = callable<[layout: string, thumb_ttl: number, gesture: string], Status>("set_settings");
+const setSettings = callable<[layout: string, thumb_ttl: number, gesture: string, gesture_px: number], Status>("set_settings");
 
 // All switching logic lives in the backend-managed daemon (alttab_daemon.py):
 // it listens to the physical keyboard via evdev and paints its own window
@@ -26,6 +27,8 @@ function Content() {
   const [status, setStatus] = useState<Status | null>(null);
   const [ttlLocal, setTtlLocal] = useState<number | null>(null);
   const ttlTimer = useRef<number | null>(null);
+  const [pxLocal, setPxLocal] = useState<number | null>(null);
+  const pxTimer = useRef<number | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -49,9 +52,9 @@ function Content() {
     } catch {}
   };
 
-  const applySettings = async (layout: string, ttl: number, gesture: string) => {
+  const applySettings = async (layout: string, ttl: number, gesture: string, px: number) => {
     try {
-      setStatus(await setSettings(layout, ttl, gesture));
+      setStatus(await setSettings(layout, ttl, gesture, px));
     } catch {}
   };
 
@@ -60,13 +63,23 @@ function Content() {
     if (ttlTimer.current) window.clearTimeout(ttlTimer.current);
     ttlTimer.current = window.setTimeout(() => {
       setTtlLocal(null);
-      void applySettings(status?.layout ?? "thumbs", v, status?.gesture ?? "bottom");
+      void applySettings(status?.layout ?? "thumbs", v, status?.gesture ?? "bottom", status?.gesture_px ?? 70);
+    }, 600);
+  };
+
+  const onPxChange = (v: number) => {
+    setPxLocal(v);
+    if (pxTimer.current) window.clearTimeout(pxTimer.current);
+    pxTimer.current = window.setTimeout(() => {
+      setPxLocal(null);
+      void applySettings(status?.layout ?? "thumbs", status?.thumb_ttl ?? 300, status?.gesture ?? "bottom", v);
     }, 600);
   };
 
   const layout = status?.layout ?? "thumbs";
   const gesture = status?.gesture ?? "bottom";
   const ttlValue = ttlLocal ?? status?.thumb_ttl ?? 300;
+  const pxValue = pxLocal ?? status?.gesture_px ?? 70;
 
   return (
     <PanelSection title="Alt+Tab Switcher">
@@ -87,7 +100,7 @@ function Content() {
           ]}
           selectedOption={layout}
           disabled={!status?.enabled}
-          onChange={(o) => void applySettings(o.data as string, status?.thumb_ttl ?? 300, gesture)}
+          onChange={(o) => void applySettings(o.data as string, status?.thumb_ttl ?? 300, gesture, pxValue)}
         />
       </PanelSectionRow>
       <PanelSectionRow>
@@ -103,7 +116,20 @@ function Content() {
           ]}
           selectedOption={gesture}
           disabled={!status?.enabled}
-          onChange={(o) => void applySettings(layout, status?.thumb_ttl ?? 300, o.data as string)}
+          onChange={(o) => void applySettings(layout, status?.thumb_ttl ?? 300, o.data as string, pxValue)}
+        />
+      </PanelSectionRow>
+      <PanelSectionRow>
+        <SliderField
+          label="Gesture distance"
+          description="Pixels the finger must travel from the edge/corner before the switcher opens. Lower = more sensitive."
+          value={pxValue}
+          min={10}
+          max={300}
+          step={5}
+          showValue={true}
+          disabled={!status?.enabled || gesture === "off" || gesture === "corners-tap"}
+          onChange={onPxChange}
         />
       </PanelSectionRow>
       <PanelSectionRow>

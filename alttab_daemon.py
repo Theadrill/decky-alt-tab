@@ -25,6 +25,12 @@ APPID = '777001'
 LOG_PATH = os.environ.get('ALTTAB_LOG', '/tmp/opencode/alttab-daemon.log')
 # Touch edge gesture: off | bottom | top | corners-swipe | corners-tap
 GESTURE_MODE = os.environ.get('ALTTAB_GESTURE', 'off').lower()
+# Pixels the finger must travel from the edge/corner before firing
+# (vertical distance for bottom/top, Manhattan-inward for corners).
+try:
+    GESTURE_PX = max(0, int(os.environ.get('ALTTAB_GESTURE_PX', '70')))
+except Exception:
+    GESTURE_PX = 70
 
 logf = open(LOG_PATH, 'a', buffering=1)
 def log(*a):
@@ -168,9 +174,9 @@ def gesture_zone(sx, sy):
 def gesture_triggered(zone, start, sx, sy):
     x0, y0 = start
     if GESTURE_MODE == 'bottom':
-        return (y0 - sy) >= 70 and abs(sx - x0) < 220
+        return (y0 - sy) >= GESTURE_PX and abs(sx - x0) < 220
     if GESTURE_MODE == 'top':
-        return (sy - y0) >= 70 and abs(sx - x0) < 220
+        return (sy - y0) >= GESTURE_PX and abs(sx - x0) < 220
     if GESTURE_MODE == 'corners-swipe':
         if zone == 'LT':
             inw = (sx - x0) + (sy - y0)
@@ -180,7 +186,7 @@ def gesture_triggered(zone, start, sx, sy):
             inw = (sx - x0) + (y0 - sy)
         else:  # RT
             inw = (x0 - sx) + (sy - y0)
-        return inw >= 70
+        return inw >= GESTURE_PX
     return False
 
 def touch_worker(path):
