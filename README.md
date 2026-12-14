@@ -73,10 +73,14 @@ of the system python3 (which ships evdev/tkinter/PyGObject). Disabling
 the plugin terminates the daemon, whose cleanup handler restores the
 previous baselayer order.
 
-The bottom of the switcher panel shows an info bar: the current
+A fixed info bar sits at the very bottom of the screen (full width,
+below the centered switcher panel): the current
 date/time on the left and the battery level (read from
 `/sys/class/power_supply/BAT*`) on the right, both following the same
-theme palette. It can be turned off in the plugin menu ("Info bar").
+theme palette. The bar is touch-sized: 64px-tall widget targets
+with 10px spacing and 28px edge margins (Material Design's 48dp
+minimum target / Apple HIG's 44pt, exceeded). It can be turned off
+in the plugin menu ("Info bar").
 While a session stays open, the bar refreshes when the minute
 changes.
 
@@ -102,9 +106,14 @@ changes.
 
 ## Roadmap
 
-- More info-bar widgets, one at a time: volume, Bluetooth and
-  Wi-Fi indicators next to the battery (idea noted; the bar's
-  date/time + battery widgets are implemented).
+- Info-bar widgets: date/time and battery are implemented, and
+  volume is live — tapping its icon opens a touch slider above
+  the bar (drag to set the default sink via PipeWire/`wpctl`, tap
+  the speaker to mute; arrow keys adjust while it is open), and
+  the icon reflects mute/level. Bluetooth lists paired devices
+  with connected ones marked (display only for now — no
+  connect/disconnect yet). Wi-Fi is still a dimmed placeholder;
+  next step is wiring its real state in, one widget at a time.
 - The touch edge gesture (bottom/top edge swipe, corner swipe/tap,
   selectable in the menu) is implemented; see "How it works" for
   the one-time udev rule it needs.

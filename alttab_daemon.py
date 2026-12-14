@@ -12,9 +12,11 @@ Mechanism (proven on-device):
 - Super tap: sticky version of the switcher (Enter commits, Esc cancels).
 """
 import base64
+import fcntl
 import glob
 import http.client
 import json
+import math
 import os
 import queue
 import re
@@ -50,22 +52,30 @@ MENU_GESTURES = os.environ.get('ALTTAB_MENU_GESTURES', '0') == '1'
 # UI language for the switcher window drawn by this daemon
 # (frontend reports the Steam client language via the backend).
 LANG = 'pt' if os.environ.get('ALTTAB_LANG', 'en').lower().startswith('pt') else 'en'
-# Info footer ("widget bar") at the bottom of the switcher panel:
-# date/time on the left, battery level on the right.
+# Info footer ("widget bar") fixed to the bottom of the screen:
+# date/time on the left, battery level on the right. Touch-sized
+# per the usual tablet guidelines (Material: >=48px targets with
+# >=8px spacing; Apple HIG: >=44px), scaled up ~15% for on-device
+# comparison: a 64px-tall bar whose widget targets are 64px wide
+# and full-height, 10px apart, with 28px screen-edge margins.
 FOOTER = os.environ.get('ALTTAB_FOOTER', '1') == '1'
-FOOTER_H = 40
+FOOTER_H = 64
 STR = {
     'en': {'title': 'Switch window', 'hint_alt': '  (release Alt to switch)',
            'hint_sticky': '  (Enter confirms, Esc cancels)',
            'hint_touch': '  (tap an app to switch)', 'empty': '(no windows)',
-           'charging': 'Charging', 'full': 'Full',
+           'bt_connected': 'Connected', 'bt_paired': 'Paired',
+           'bt_none': '(no paired devices)', 'bt_on': 'On', 'bt_off': 'Off',
+           'bt_more': '+%d more',
            'wd': ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'],
            'mon': ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
                    'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']},
     'pt': {'title': 'Alternar janela', 'hint_alt': '  (solte o Alt para trocar)',
            'hint_sticky': '  (Enter confirma, Esc cancela)',
            'hint_touch': '  (toque em um app para trocar)', 'empty': '(nenhuma janela)',
-           'charging': 'Carregando', 'full': 'Cheio',
+           'bt_connected': 'Conectado', 'bt_paired': 'Pareado',
+           'bt_none': '(nenhum dispositivo pareado)', 'bt_on': 'Ligado', 'bt_off': 'Desligado',
+           'bt_more': '+%d mais',
            'wd': ['seg', 'ter', 'qua', 'qui', 'sex', 'sáb', 'dom'],
            'mon': ['jan', 'fev', 'mar', 'abr', 'mai', 'jun',
                    'jul', 'ago', 'set', 'out', 'nov', 'dez']},
@@ -75,6 +85,55 @@ logf = open(LOG_PATH, 'a', buffering=1)
 def log(*a):
     print(*a, file=logf, flush=True)
     print(*a, flush=True)
+
+_lock_f = None
+
+def _acquire_single_instance():
+    """One daemon at a time, via flock on alttab-daemon.lock next
+    to the log file. A leftover daemon from a previous loader
+    generation (orphaned when its backend died without stopping
+    it) would otherwise process the same keyboard/touch events
+    as the new instance and fight over the baselayer. If the
+    lock is held, ask the holder to exit (SIGTERM runs its
+    cleanup) and take over."""
+    global _lock_f
+    lock_path = os.path.join(os.path.dirname(os.path.abspath(LOG_PATH)), 'alttab-daemon.lock')
+    _lock_f = open(lock_path, 'a+')
+    def _try():
+        try:
+            fcntl.flock(_lock_f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            return False
+    def _stamp():
+        _lock_f.seek(0)
+        _lock_f.truncate()
+        _lock_f.write(str(os.getpid()))
+        _lock_f.flush()
+    if _try():
+        _stamp()
+        return
+    try:
+        _lock_f.seek(0)
+        old_pid = int(_lock_f.read().strip() or 0)
+    except Exception:
+        old_pid = 0
+    log('single-instance lock held by pid', old_pid, '- terminating it and taking over')
+    if old_pid and old_pid != os.getpid():
+        try:
+            os.kill(old_pid, signal.SIGTERM)
+        except Exception:
+            pass
+    for _ in range(30):
+        time.sleep(0.1)
+        if _try():
+            _stamp()
+            log('single-instance lock taken over from pid', old_pid)
+            return
+    log('single-instance lock unavailable; exiting')
+    sys.exit(0)
+
+_acquire_single_instance()
 
 def xprop(args, disp, timeout=8):
     try:
@@ -677,13 +736,42 @@ def mru_snapshot():
         return list(mru)
 
 def mru_thread():
+    global _focus_stolen, _vol_drag
     last = None
+    stolen_since = None
     while True:
         cur = focused_app()
         if cur and cur != last:
             if cur != APPID:
                 mru_push(cur)
             last = cur
+        # Focus-steal recovery: Steam re-fronts itself on every
+        # external volume change to show its OSD. Fighting that
+        # mid-drag (re-fronting every poll) strobes the screen,
+        # so while a volume drag is in progress we let Steam
+        # keep the front (stable picture, live audio, session
+        # alive underneath, blind keys ignored via _focus_stolen)
+        # and just cancel our stuck drag state. Once the steal
+        # persists without a drag, re-front the switcher so the
+        # session reappears instead of being orphaned.
+        if session is not None and cur is not None and cur != APPID:
+            if not _focus_stolen:
+                log('focus stolen by', cur, 'while switcher open')
+            _focus_stolen = True
+            now = time.time()
+            if stolen_since is None:
+                stolen_since = now
+            elif now - stolen_since > 1.0:
+                if _vol_drag:
+                    _vol_drag = False
+                    log('volume drag interrupted by focus steal')
+                else:
+                    log('re-fronting switcher after steal by', cur)
+                    set_baselayer([APPID] + [a for a in session.saved if a != APPID])
+                stolen_since = now
+        else:
+            _focus_stolen = False
+            stolen_since = None
         time.sleep(0.25)
 
 # ---------------- Tk window ----------------
@@ -695,6 +783,16 @@ root.title('AltTabSwitcher')
 root.geometry('1280x800+0+0')
 cv = tk.Canvas(root, width=1280, height=800, bg='#101216', highlightthickness=0)
 cv.pack(fill='both', expand=True)
+# Touch-first UI: gamescope's touchpad emulation turns touches
+# into pointer events and draws the mouse cursor while touching.
+# Hide the cursor shape over our fullscreen window so touches do
+# not show a pointer (mouse users lose the visible cursor over
+# the switcher, but clicks still land where they aim).
+for _w in (root, cv):
+    try:
+        _w.config(cursor='none')
+    except Exception:
+        pass
 root.update_idletasks()
 
 def find_toplevel():
@@ -1052,6 +1150,12 @@ def focusable_apps():
 # ---------------- session state ----------------
 class Session:
     def __init__(self, sticky, via_touch=False):
+        global volume_open, _vol_drag, _vol_pending, bt_open
+        volume_open = False
+        _vol_drag = False
+        _vol_pending = False
+        bt_open = False
+        suppress_volume_overlay()
         self.sticky = sticky
         self.via_touch = via_touch
         self.saved = read_cardinal_root('GAMESCOPECTRL_BASELAYER_APPID')
@@ -1122,12 +1226,34 @@ shift_devices = set()
 meta_down_at = None
 meta_other = False
 _footer_stamp = None
+volume_open = False
+volume_pct = None
+volume_muted = False
+_vol_drag = False
+_vol_last_send = 0.0
+_vol_last_pct = None
+_vol_pending = False  # local slider changes not yet sent to the audio server
+_vol_remembered = None  # last non-zero level, restored on unmute
+_audio_device_id = None  # Steam Audio API output device id (cached)
+_suppress_active = False  # we incremented Steam's volume-overlay suppression refcount
+_focus_stolen = False  # Steam took the front while a session is open (volume OSD)
+bt_open = False
+_bt_panel = None  # (x0, y0, x1, y1) of the bluetooth list panel
+_bt_cache = None  # (devices, powered) from read_bluetooth()
+_bt_cache_ts = 0.0
+_slider_panel = None
+_slider_mute = None
+_slider_minus = None
+_slider_plus = None
+_slider_track = None  # (track_x0, track_x1, center_y)
 
 NAME_FONT = tkfont.Font(family='Sans', size=22)
 NAME_FONT16 = tkfont.Font(family='Sans', size=16)
 TITLE_FONT = tkfont.Font(family='Sans', size=22, weight='bold')
-FOOTER_FONT = tkfont.Font(family='Sans', size=16)
+FOOTER_FONT = tkfont.Font(family='Sans', size=21)
+PANEL_FONT = tkfont.Font(family='Sans', size=20)
 ROW_RECTS = []
+FOOTER_RECTS = []  # (x0, y0, x1, y1, widget name) touch targets in the bottom bar
 
 def fit_text(text, max_w, font=None):
     font = font or NAME_FONT
@@ -1157,37 +1283,499 @@ def footer_clock_text():
         STR['wd'][now.tm_wday], now.tm_mday, STR['mon'][now.tm_mon - 1],
         now.tm_year, now.tm_hour, now.tm_min)
 
-def draw_footer(px0, px1, panel_bottom, P):
-    """Info bar strip at the bottom of the panel (date/time left,
-    battery right), inset so the panel outline stays visible.
-    Future widgets (volume, Bluetooth, Wi-Fi indicators) can be
-    added to the right group next to the battery — intentionally
-    not implemented yet; widgets come one at a time."""
+def _audio_env():
+    # The Decky loader service does not carry XDG_RUNTIME_DIR, which
+    # wpctl/pactl need to reach the user's PipeWire/Pulse socket.
+    env = dict(os.environ)
+    if not env.get('XDG_RUNTIME_DIR'):
+        env['XDG_RUNTIME_DIR'] = '/run/user/%d' % os.getuid()
+    return env
+
+def read_volume():
+    """(percent 0..100, muted) of the default sink, or (None, False)
+    when neither wpctl (WirePlumber) nor pactl is usable."""
+    try:
+        out = subprocess.run(['wpctl', 'get-volume', '@DEFAULT_AUDIO_SINK@'],
+                             capture_output=True, text=True, timeout=3, env=_audio_env()).stdout
+        m = re.search(r'Volume:\s*([0-9]*\.?[0-9]+)', out)
+        if m:
+            return max(0, min(100, round(float(m.group(1)) * 100))), '[MUTED]' in out
+    except Exception:
+        pass
+    try:
+        out = subprocess.run(['pactl', 'get-sink-volume', '@DEFAULT_SINK@'],
+                             capture_output=True, text=True, timeout=3, env=_audio_env()).stdout
+        m = re.search(r'(\d+)%', out)
+        if m:
+            mo = subprocess.run(['pactl', 'get-sink-mute', '@DEFAULT_SINK@'],
+                                capture_output=True, text=True, timeout=3, env=_audio_env()).stdout
+            return max(0, min(100, int(m.group(1)))), 'Mute: yes' in mo
+    except Exception:
+        pass
+    return None, False
+
+def _steam_audio_device_id():
+    global _audio_device_id
+    if _audio_device_id is not None:
+        return _audio_device_id or None
+    try:
+        raw = _cdp_evaluate(
+            "(async()=>{const d=await window.SteamClient.System.Audio.GetDevices();"
+            "return String(d.activeOutputDeviceId);})()", 'SharedJSContext', timeout=3)
+        _audio_device_id = int(raw)
+    except Exception:
+        _audio_device_id = False
+    return _audio_device_id or None
+
+def _ensure_audio_store():
+    """Locate SteamUI's audio-device store singleton (the object
+    carrying m_nSuppressVolumeOverlayRefCount) via the webpack
+    module cache and stash it on window.__alttabAudioStore.
+    Returns True when the store is reachable."""
+    expr = r"""(()=>{ try{
+      if(window.__alttabAudioStore) return 'ok';
+      if(!window.__wreq){
+        window.webpackChunksteamui.push([[987654321],{987654321:(m,e,r)=>{m.exports={probe:1};}},(r)=>{window.__wreq=r;}]);
+      }
+      const req=window.__wreq; if(!req) return 'no-req';
+      const KEY='m_nSuppressVolumeOverlayRefCount';
+      let foundId=null; const t0=Date.now();
+      for(const id of Object.keys(req.m)){
+        if(Date.now()-t0>9000) break;
+        try{ if(String(req.m[id]).includes(KEY)){ foundId=id; break; } }catch(e){}
+      }
+      if(!foundId) return 'no-module';
+      let exp; try{ exp=req(foundId); }catch(e){ return 'req-err'; }
+      const seen=new Set();
+      const scan=(o,d)=>{
+        if(!o||d<0) return false;
+        if(typeof o!=='object'&&typeof o!=='function') return false;
+        if(seen.has(o)) return false; seen.add(o);
+        try{ if(Object.prototype.hasOwnProperty.call(o,KEY)){ window.__alttabAudioStore=o; return true; } }catch(e){}
+        if(d>0){ try{ for(const k of Object.getOwnPropertyNames(o)){ let v; try{v=o[k];}catch(e){continue;} if(v&&(typeof v==='object'||typeof v==='function')&&scan(v,d-1)) return true; } }catch(e){} }
+        return false;
+      };
+      return scan(exp,4) ? 'ok' : 'no-store';
+    }catch(e){ return 'err '+String(e); } })()"""
+    try:
+        return _cdp_evaluate(expr, 'SharedJSContext', timeout=15) == 'ok'
+    except Exception as e:
+        log('audio store locate failed:', e)
+        return False
+
+def suppress_volume_overlay():
+    """Increment Steam's volume-overlay suppression refcount for
+    the duration of a switcher session, so Steam does not front
+    its native volume OSD over our slider on volume changes."""
+    global _suppress_active
+    if _suppress_active:
+        return
+    if not _ensure_audio_store():
+        return
+    try:
+        r = _cdp_evaluate(
+            "(()=>{const s=window.__alttabAudioStore; if(!s||typeof s.SuppressVolumeOverlay!=='function')return 'no';"
+            "s.SuppressVolumeOverlay(); return 'rc='+s.m_nSuppressVolumeOverlayRefCount;})()",
+            'SharedJSContext', timeout=3)
+        if str(r).startswith('rc='):
+            _suppress_active = True
+            log('volume overlay suppressed:', r)
+    except Exception as e:
+        log('suppress volume overlay failed:', e)
+
+def unsuppress_volume_overlay():
+    global _suppress_active
+    if not _suppress_active:
+        return
+    _suppress_active = False
+    try:
+        r = _cdp_evaluate(
+            "(()=>{const s=window.__alttabAudioStore; if(!s||typeof s.UnSuppressVolumeOverlay!=='function')return 'no';"
+            "s.UnSuppressVolumeOverlay(); return 'rc='+s.m_nSuppressVolumeOverlayRefCount;})()",
+            'SharedJSContext', timeout=3)
+        log('volume overlay unsuppressed:', r)
+    except Exception as e:
+        log('unsuppress volume overlay failed:', e)
+
+def _send_volume(pct, muted):
+    pct = max(0, min(100, int(round(pct))))
+    # Prefer Steam's own audio API: a change originated by Steam
+    # itself does not make it front its native volume OSD over
+    # our switcher (verified on device: SetDeviceVolume(device,
+    # AllOutput=1, fraction) applies with no focus steal).
+    sent = False
+    dev = _steam_audio_device_id()
+    if dev:
+        try:
+            _cdp_evaluate(
+                "(()=>{window.SteamClient.System.Audio.SetDeviceVolume(%d,1,%.3f);return 'sent';})()"
+                % (dev, pct / 100.0), 'SharedJSContext', timeout=3)
+            sent = True
+        except Exception:
+            pass
+    if muted:
+        # The Steam Audio API has no mute; pulse mute via wpctl.
+        try:
+            subprocess.run(['wpctl', 'set-mute', '@DEFAULT_AUDIO_SINK@', '1'],
+                           capture_output=True, timeout=3, env=_audio_env())
+            return True
+        except Exception:
+            pass
+        try:
+            subprocess.run(['pactl', 'set-sink-mute', '@DEFAULT_SINK@', '1'],
+                           capture_output=True, timeout=3, env=_audio_env())
+            return True
+        except Exception as e:
+            log('volume mute failed:', e)
+            return sent
+    if sent:
+        # Steam API has no mute; make sure the pulse mute flag is
+        # cleared so unmuting by volume-up actually makes sound.
+        try:
+            subprocess.run(['wpctl', 'set-mute', '@DEFAULT_AUDIO_SINK@', '0'],
+                           capture_output=True, timeout=3, env=_audio_env())
+        except Exception:
+            pass
+        return True
+    try:
+        subprocess.run(['wpctl', 'set-mute', '@DEFAULT_AUDIO_SINK@', '0'],
+                       capture_output=True, timeout=3, env=_audio_env())
+        r = subprocess.run(['wpctl', 'set-volume', '@DEFAULT_AUDIO_SINK@', '%.2f' % (pct / 100)],
+                           capture_output=True, timeout=3, env=_audio_env())
+        if r.returncode != 0:
+            raise RuntimeError('wpctl set-volume rc=%d' % r.returncode)
+        return True
+    except Exception:
+        pass
+    try:
+        subprocess.run(['pactl', 'set-sink-mute', '@DEFAULT_SINK@', '0'],
+                       capture_output=True, timeout=3, env=_audio_env())
+        subprocess.run(['pactl', 'set-sink-volume', '@DEFAULT_SINK@', '%d%%' % pct],
+                       capture_output=True, timeout=3, env=_audio_env())
+        return True
+    except Exception as e:
+        log('volume set failed:', e)
+        return False
+
+def refresh_volume():
+    global volume_pct, volume_muted, _vol_remembered
+    if _vol_pending or _vol_drag:
+        # Local slider value is ahead of the audio server; a
+        # refresh here would clobber the in-progress adjustment.
+        return volume_pct
+    pct, muted = read_volume()
+    if pct is not None:
+        volume_pct, volume_muted = pct, muted
+        if pct > 0 and not muted:
+            _vol_remembered = pct
+    return volume_pct
+
+def apply_volume(pct, send=True):
+    """Update the tracked volume and send it to the audio server
+    (throttled ~12/s), so the user hears the level change while
+    dragging. Steam's native volume OSD may overlay the screen
+    on external changes, but it does not take our baselayer
+    focus — the session survives underneath and reappears when
+    the OSD fades (mru_thread re-fronts us if focus is stolen).
+    send=False exists for local-only updates; refresh_volume
+    must not clobber a local value that is ahead of the server."""
+    global volume_pct, volume_muted, _vol_last_send, _vol_last_pct, _vol_pending, _vol_remembered
+    pct = max(0, min(100, int(round(pct))))
+    volume_pct = pct
+    if pct > 0:
+        volume_muted = False
+        _vol_remembered = pct
+    if not send:
+        _vol_pending = True
+        return
+    now = time.time()
+    if pct == _vol_last_pct or (now - _vol_last_send < 0.08 and _vol_last_pct is not None):
+        return
+    _vol_last_send, _vol_last_pct = now, pct
+    _send_volume(pct, volume_muted)
+    _vol_pending = False
+
+def toggle_volume_mute():
+    """Mute remembers the level: muting drops to 0, unmuting
+    restores the last non-zero level."""
+    global volume_muted, volume_pct, _vol_remembered, _vol_last_pct, _vol_pending
+    refresh_volume()
+    if not volume_muted:
+        if volume_pct:
+            _vol_remembered = volume_pct
+        volume_muted = True
+        target = 0
+    else:
+        volume_muted = False
+        target = _vol_remembered or volume_pct or 0
+    volume_pct = target
+    _vol_last_pct = target
+    _vol_pending = False
+    _send_volume(target, volume_muted)
+    log('volume mute toggle ->', volume_muted, 'level', target, '% (remembered', _vol_remembered, ')')
+
+def flush_volume():
+    """Send pending slider changes to the audio server, once.
+    Called when the slider closes or the session ends — after
+    that, Steam's native OSD may flash over the target app like
+    any normal volume change, but never over our open switcher."""
+    global _vol_pending, _vol_last_pct
+    if _vol_pending and volume_pct is not None:
+        _vol_last_pct = volume_pct
+        _send_volume(volume_pct, volume_muted)
+        log('volume applied ->', volume_pct, '% muted=', volume_muted)
+    _vol_pending = False
+
+def read_bluetooth():
+    """(paired devices, adapter powered) via bluetoothctl.
+    Devices are (name, address, connected) tuples."""
+    powered = False
+    try:
+        show = subprocess.run(['bluetoothctl', 'show'],
+                              capture_output=True, text=True, timeout=5).stdout
+        powered = 'Powered: yes' in show
+    except Exception:
+        pass
+    devs = []
+    seen = set()
+    try:
+        out = subprocess.run(['bluetoothctl', 'devices', 'Paired'],
+                             capture_output=True, text=True, timeout=5).stdout
+        for line in out.splitlines():
+            m = re.match(r'Device\s+((?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2})\s+(.*)$', line.strip())
+            if m and m.group(1) not in seen:
+                seen.add(m.group(1))
+                devs.append([m.group(2).strip(), m.group(1), False])
+    except Exception:
+        pass
+    try:
+        cout = subprocess.run(['bluetoothctl', 'devices', 'Connected'],
+                              capture_output=True, text=True, timeout=5).stdout
+        conn = set()
+        for line in cout.splitlines():
+            m = re.match(r'Device\s+((?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2})', line.strip())
+            if m:
+                conn.add(m.group(1))
+        for d in devs:
+            d[2] = d[1] in conn
+    except Exception:
+        pass
+    return [(n, a, c) for n, a, c in devs], powered
+
+def _bt_state(force=False):
+    global _bt_cache, _bt_cache_ts
+    now = time.time()
+    if force or _bt_cache is None or now - _bt_cache_ts > 5:
+        _bt_cache = read_bluetooth()
+        _bt_cache_ts = now
+    return _bt_cache
+
+def draw_placeholder_wifi(cx, fy, color):
+    """Wi-Fi fan icon. Placeholder: no radio state behind it yet."""
+    doty = fy + 13
+    for r in (10, 18, 26):
+        pts = []
+        for deg in range(45, 136, 9):
+            a = math.radians(deg)
+            pts += [cx + r * math.cos(a), doty - r * math.sin(a)]
+        cv.create_line(pts, fill=color, width=3)
+    cv.create_oval(cx - 3.5, doty - 3.5, cx + 3.5, doty + 3.5, fill=color, outline='')
+
+def draw_placeholder_bluetooth(cx, fy, color):
+    """Bluetooth bind-rune icon. Placeholder: no radio state yet."""
+    pts = [cx - 7.0, fy - 7.0, cx + 7.0, fy + 7.0, cx, fy + 14.0,
+           cx, fy - 14.0, cx + 7.0, fy - 7.0, cx - 7.0, fy + 7.0]
+    cv.create_line(pts, fill=color, width=3, capstyle='projecting')
+
+def draw_placeholder_volume(cx, fy, color, muted=False, pct=None):
+    """Speaker icon reflecting the real volume state: X when
+    muted, no waves at 0, one wave below 50%, two waves above
+    (two waves when the state is unknown/placeholder)."""
+    cv.create_polygon([(cx - 18, fy - 5), (cx - 10, fy - 5), (cx - 1, fy - 14),
+                       (cx - 1, fy + 14), (cx - 10, fy + 5), (cx - 18, fy + 5)],
+                      fill=color, outline='')
+    if muted:
+        cv.create_line([(cx + 4, fy - 6), (cx + 13, fy + 6)], fill=color, width=3)
+        cv.create_line([(cx + 4, fy + 6), (cx + 13, fy - 6)], fill=color, width=3)
+        return
+    waves = (9, 16) if (pct is None or pct >= 50) else ((9,) if pct > 0 else ())
+    for r in waves:
+        pts = []
+        for deg in range(-50, 51, 10):
+            a = math.radians(deg)
+            pts += [cx + 2 + r * math.cos(a), fy + r * math.sin(a)]
+        cv.create_line(pts, fill=color, width=3)
+
+def draw_volume_slider(P):
+    """Volume slider overlay just above the bottom bar: mute
+    button (speaker icon), then - / + step buttons flanking the
+    draggable track, percent at the right. All targets are
+    touch-sized (56px)."""
+    global _slider_panel, _slider_mute, _slider_minus, _slider_plus, _slider_track
+    refresh_volume()
+    W, H = 680, 72
+    x0 = (1280 - W) // 2
+    y1 = 800 - FOOTER_H - 16
+    y0 = y1 - H
+    x1 = x0 + W
+    cy = (y0 + y1) // 2
+    _slider_panel = (x0, y0, x1, y1)
+    cv.create_rectangle(x0, y0, x1, y1, fill=P['panel'], outline=P['panel_edge'], width=3)
+    _slider_mute = (x0 + 8, y0 + 8, x0 + 64, y1 - 8)
+    draw_placeholder_volume(x0 + 36, cy, P['text_muted'] if volume_muted else P['text_name'],
+                            volume_muted, volume_pct)
+    _slider_minus = (x0 + 72, y0 + 8, x0 + 128, y1 - 8)
+    _slider_plus = (x1 - 152, y0 + 8, x1 - 96, y1 - 8)
+    for rect, glyph in ((_slider_minus, '-'), (_slider_plus, '+')):
+        bcx, bcy = (rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2
+        br = 22
+        cv.create_oval(bcx - br, bcy - br, bcx + br, bcy + br,
+                       fill=P['card'], outline=P['card_edge'], width=2)
+        cv.create_line([(bcx - 10, bcy), (bcx + 10, bcy)], fill=P['text_title'], width=4)
+        if glyph == '+':
+            cv.create_line([(bcx, bcy - 10), (bcx, bcy + 10)], fill=P['text_title'], width=4)
+    tx0, tx1, th = x0 + 136, x1 - 160, 14
+    _slider_track = (tx0, tx1, cy)
+    cv.create_rectangle(tx0, cy - th // 2, tx1, cy + th // 2, fill=P['card'], outline=P['card_edge'], width=2)
+    pct = volume_pct or 0
+    fx = tx0 + round((tx1 - tx0) * pct / 100)
+    if fx > tx0:
+        cv.create_rectangle(tx0, cy - th // 2, fx, cy + th // 2, fill=P['accent'], outline='')
+    r = 17
+    cv.create_oval(fx - r, cy - r, fx + r, cy + r, fill=P['text_title'], outline=P['accent'], width=3)
+    label = '--%' if volume_pct is None else '%d%%' % volume_pct
+    cv.create_text(x1 - 24, cy, text=label, fill=P['text_muted'] if volume_muted else P['text_title'],
+                   font=('Sans', 21, 'bold'), anchor='e')
+
+def draw_bluetooth_panel(P):
+    """Paired-devices list above the bottom bar. Display only for
+    now: connected devices are marked with a check; taps on rows
+    do nothing yet (no connect/disconnect logic)."""
+    global _bt_panel
+    devs, powered = _bt_state(force=True)
+    W = 620
+    HEADER_H = 48
+    ROW_H = 56
+    MAX_ROWS = 8
+    shown = devs[:MAX_ROWS]
+    overflow = len(devs) - len(shown)
+    rows = shown if shown else [None]
+    panel_h = HEADER_H + len(rows) * ROW_H + (28 if overflow else 12)
+    x0 = (1280 - W) // 2
+    x1 = x0 + W
+    y1 = 800 - FOOTER_H - 16
+    y0 = y1 - panel_h
+    _bt_panel = (x0, y0, x1, y1)
+    cv.create_rectangle(x0, y0, x1, y1, fill=P['panel'], outline=P['panel_edge'], width=3)
+    draw_placeholder_bluetooth(x0 + 36, y0 + HEADER_H // 2, P['accent'] if powered else P['text_muted'])
+    cv.create_text(x0 + 64, y0 + HEADER_H // 2, text='Bluetooth', fill=P['text_title'],
+                   font=('Sans', 20, 'bold'), anchor='w')
+    cv.create_text(x1 - 20, y0 + HEADER_H // 2, text=STR['bt_on'] if powered else STR['bt_off'],
+                   fill=P['text_name'] if powered else P['text_muted'], font=FOOTER_FONT, anchor='e')
+    cv.create_line(x0 + 16, y0 + HEADER_H, x1 - 16, y0 + HEADER_H, fill=P['card_edge'], width=2)
+    for i, dev in enumerate(rows):
+        cy = y0 + HEADER_H + i * ROW_H + ROW_H // 2
+        if dev is None:
+            cv.create_text(640, cy, text=STR['bt_none'], fill=P['text_muted'], font=FOOTER_FONT, anchor='center')
+            continue
+        name, addr, connected = dev
+        draw_placeholder_bluetooth(x0 + 36, cy, P['accent'] if connected else P['text_muted'])
+        fg = P['text_title'] if connected else P['text_name']
+        label = fit_text(name, W - 72 - 150, PANEL_FONT)
+        cv.create_text(x0 + 72, cy, text=label, fill=fg, font=PANEL_FONT, anchor='w')
+        if connected:
+            cv.create_line([(x1 - 158, cy), (x1 - 150, cy + 7), (x1 - 136, cy - 10)],
+                           fill=P['accent'], width=4, capstyle='projecting', joinstyle='round')
+            cv.create_text(x1 - 128, cy, text=STR['bt_connected'], fill=P['accent'],
+                           font=('Sans', 18, 'bold'), anchor='w')
+        else:
+            cv.create_text(x1 - 20, cy, text=STR['bt_paired'], fill=P['text_muted'],
+                           font=FOOTER_FONT, anchor='e')
+    if overflow:
+        oy = y0 + HEADER_H + len(rows) * ROW_H + 14
+        cv.create_text(640, oy, text=STR['bt_more'] % overflow, fill=P['text_muted'],
+                       font=('Sans', 16), anchor='center')
+
+def draw_footer(P):
+    """Info bar fixed to the bottom of the screen (full width,
+    below the switcher panel, which is centered): date/time left,
+    battery right, with volume/Bluetooth/Wi-Fi as dimmed
+    placeholders (no system logic yet) in a group left of the
+    battery; real state arrives one widget at a time."""
+    px0, px1, panel_bottom = 0, 1280, 800
     global _footer_stamp
     _footer_stamp = time.strftime('%Y%m%d%H%M')
+    FOOTER_RECTS.clear()
     fy0 = panel_bottom - FOOTER_H
     fy = fy0 + FOOTER_H // 2
-    cv.create_rectangle(px0 + 3, fy0, px1 - 3, panel_bottom - 3, fill=P['card'], outline='')
+    cv.create_rectangle(px0 + 3, fy0, px1 - 3, panel_bottom - 3, fill=P['panel'], outline='')
     cv.create_line(px0 + 3, fy0, px1 - 3, fy0, fill=P['card_edge'], width=2)
-    cv.create_text(px0 + 24, fy, text=footer_clock_text(), fill=P['text_muted'], font=FOOTER_FONT, anchor='w')
+    cv.create_text(px0 + 28, fy, text=footer_clock_text(), fill=P['text_muted'], font=FOOTER_FONT, anchor='w')
     bat = read_battery()
+    pct_text = ''
+    status = ''
+    pct_left = px1 - 28
     if bat:
         pct, status = bat
-        bw, bh = 36, 18
-        bx1, bx0 = px1 - 24, px1 - 24 - bw
+        pct_text = '%d%%' % pct
+        pct_left = (px1 - 28 - 51 - 14) - FOOTER_FONT.measure(pct_text)
+    # Placeholder widgets (volume, Bluetooth, Wi-Fi) left of the
+    # battery group: dimmed, no system state behind them yet.
+    # Each gets a 64px-wide, full-bar-height touch target, 10px
+    # apart, glyph centered (see FOOTER_H comment).
+    ph = _mix(P['text_muted'], P['panel'], 0.65)
+    cursor = pct_left - (39 if status in ('Charging', 'Not charging', 'Full') else 23)
+    for name, draw_fn in (('wifi', draw_placeholder_wifi),):
+        x1 = cursor
+        x0 = x1 - 64
+        FOOTER_RECTS.append((x0, fy0, x1, panel_bottom, name))
+        draw_fn((x0 + x1) // 2, fy, ph)
+        cursor = x0 - 10
+    # Bluetooth widget: lit while the adapter is powered (the
+    # paired-device list itself is fetched when its panel opens).
+    _devs, _bt_powered = _bt_state()
+    x1 = cursor
+    x0 = x1 - 64
+    FOOTER_RECTS.append((x0, fy0, x1, panel_bottom, 'bluetooth'))
+    draw_placeholder_bluetooth((x0 + x1) // 2, fy, P['text_name'] if _bt_powered else ph)
+    cursor = x0 - 10
+    # Volume widget is live: icon reflects the real sink state and
+    # its touch target toggles the slider overlay (see below).
+    refresh_volume()
+    vol_color = ph if volume_pct is None else (P['text_muted'] if volume_muted else P['text_name'])
+    x1 = cursor
+    x0 = x1 - 64
+    FOOTER_RECTS.append((x0, fy0, x1, panel_bottom, 'volume'))
+    draw_placeholder_volume((x0 + x1) // 2, fy, vol_color, volume_muted, volume_pct)
+    if bat:
+        FOOTER_RECTS.append((pct_left - (35 if status in ('Charging', 'Not charging', 'Full') else 0),
+                             fy0, px1, panel_bottom, 'battery'))
+    if bat:
+        bw, bh = 51, 28
+        bx1, bx0 = px1 - 28, px1 - 28 - bw
         by0, by1 = fy - bh // 2, fy + bh // 2
         fill = P['accent'] if status == 'Charging' else P['text_name']
-        cv.create_rectangle(bx0, by0, bx0 + bw, by1, outline=P['text_muted'], width=2)
+        cv.create_rectangle(bx0, by0, bx0 + bw, by1, outline=P['text_muted'], width=3)
         inner = max(0, round((bw - 6) * pct / 100))
         if inner > 0:
             cv.create_rectangle(bx0 + 3, by0 + 3, bx0 + 3 + inner, by1 - 3, fill=fill, outline='')
-        cv.create_rectangle(bx1 + 1, fy - 5, bx1 + 5, fy + 5, fill=P['text_muted'], outline='')
-        pct_text = '%d%%' % pct
-        cv.create_text(bx0 - 10, fy, text=pct_text, fill=P['text_name'], font=FOOTER_FONT, anchor='e')
-        stext = STR['charging'] if status == 'Charging' else (STR['full'] if status == 'Full' else '')
-        if stext:
-            sx = bx0 - 10 - FOOTER_FONT.measure(pct_text) - 14
-            cv.create_text(sx, fy, text=stext, fill=P['text_muted'], font=FOOTER_FONT, anchor='e')
+        cv.create_rectangle(bx1 + 1, fy - 8, bx1 + 7, fy + 8, fill=P['text_muted'], outline='')
+        text_right = bx0 - 14
+        cv.create_text(text_right, fy, text=pct_text, fill=P['text_name'], font=FOOTER_FONT, anchor='e')
+        if status == 'Charging':
+            # Lightning bolt just left of the percentage.
+            cx = text_right - FOOTER_FONT.measure(pct_text) - 25
+            pts = [(cx + 6, fy - 16), (cx + 18, fy - 16), (cx + 9, fy - 2),
+                   (cx + 17, fy - 2), (cx + 3, fy + 16), (cx + 9, fy + 2),
+                   (cx + 2, fy + 2)]
+            cv.create_polygon(pts, fill=P['accent'], outline='')
+        elif status in ('Not charging', 'Full'):
+            # Check mark instead of the bolt: plugged in but held
+            # at the charge limit (e.g. 90%) or full — connected,
+            # not actively charging.
+            cx = text_right - FOOTER_FONT.measure(pct_text) - 25
+            cv.create_line([(cx + 2, fy + 1), (cx + 9, fy + 9), (cx + 20, fy - 11)],
+                           fill=P['accent'], width=4, capstyle='projecting', joinstyle='round')
 
 def draw_title_text(sess, max_w):
     hint = STR['hint_touch'] if sess.via_touch else (STR['hint_sticky'] if sess.sticky else STR['hint_alt'])
@@ -1205,13 +1793,19 @@ def draw(sess):
     cv.create_rectangle(0, 0, 1280, 800, fill=P['bg'])
     if not sess.apps:
         cv.create_text(640, 400, text=STR['empty'], fill=P['text_muted'], font=('Sans', 24))
+        if FOOTER:
+            draw_footer(P)
+        if volume_open:
+            draw_volume_slider(P)
+        if bt_open:
+            draw_bluetooth_panel(P)
         root.update_idletasks()
         return
     if LAYOUT != 'thumbs':
         # List layout: icon + name rows (no thumbnail captures).
         n = len(sess.apps)
         row_h = 52
-        panel_h = 104 + n * row_h + 30 + (FOOTER_H if FOOTER else 0)
+        panel_h = 104 + n * row_h + 30
         y0 = (800 - panel_h) // 2
         cv.create_rectangle(240, y0, 1040, y0 + panel_h, fill=P['panel'], outline=P['panel_edge'], width=3)
         cv.create_text(640, y0 + 45, text=draw_title_text(sess, 768), fill=P['text_title'], font=TITLE_FONT)
@@ -1234,7 +1828,11 @@ def draw(sess):
             ROW_RECTS.append((260, y - 26, 1020, y + 26, i))
             cv.create_text(tx, y, text=label, fill=fg, font=('Sans', 22), anchor='w')
         if FOOTER:
-            draw_footer(240, 1040, y0 + panel_h, P)
+            draw_footer(P)
+        if volume_open:
+            draw_volume_slider(P)
+        if bt_open:
+            draw_bluetooth_panel(P)
         root.update_idletasks()
         return
     n = len(sess.apps)
@@ -1242,7 +1840,7 @@ def draw(sess):
     cols = max(1, min(n, 5))
     rows = (n + cols - 1) // cols
     panel_w = cols * CARD_W + (cols - 1) * GAP + 32
-    panel_h = 64 + rows * (CARD_H + GAP) - GAP + 18 + (FOOTER_H if FOOTER else 0)
+    panel_h = 64 + rows * (CARD_H + GAP) - GAP + 18
     px = (1280 - panel_w) // 2
     py = (800 - panel_h) // 2
     cv.create_rectangle(px, py, px + panel_w, py + panel_h, fill=P['panel'], outline=P['panel_edge'], width=3)
@@ -1283,20 +1881,88 @@ def draw(sess):
             cv.create_text(cx + CARD_W // 2, label_y, text=label,
                            fill=fg, font=('Sans', 16), anchor='center')
     if FOOTER:
-        draw_footer(px, px + panel_w, py + panel_h, P)
+        draw_footer(P)
+    if volume_open:
+        draw_volume_slider(P)
+    if bt_open:
+        draw_bluetooth_panel(P)
     root.update_idletasks()
 
 def end_session(commit):
-    global session
+    global session, volume_open, _vol_drag, bt_open
     if session is None:
         return
+    volume_open = False
+    _vol_drag = False
+    bt_open = False
+    flush_volume()
+    unsuppress_volume_overlay()
     chosen = session.commit() if commit else (session.cancel() or None)
     session = None
     mru_push(chosen) if chosen else None
 
 def on_canvas_click(event):
-    global session
+    global session, volume_open, _vol_drag, _vol_last_pct, bt_open
     if session is None:
+        return
+    if volume_open and _slider_panel:
+        px0, py0, px1, py1 = _slider_panel
+        if px0 <= event.x <= px1 and py0 <= event.y <= py1:
+            mx0, my0, mx1, my1 = _slider_mute
+            if mx0 <= event.x <= mx1 and my0 <= event.y <= my1:
+                toggle_volume_mute()
+                draw(session)
+                return
+            for rect, delta in ((_slider_minus, -5), (_slider_plus, 5)):
+                rx0, ry0, rx1, ry1 = rect
+                if rx0 <= event.x <= rx1 and ry0 <= event.y <= ry1:
+                    refresh_volume()
+                    if volume_pct is not None:
+                        apply_volume(volume_pct + delta)
+                        log('volume step ->', volume_pct, '% (pending)')
+                        draw(session)
+                    return
+            tx0, tx1, tcy = _slider_track
+            if tx0 - 8 <= event.x <= tx1 + 8 and tcy - 28 <= event.y <= tcy + 28:
+                _vol_drag = True
+                apply_volume((event.x - tx0) * 100 / (tx1 - tx0))
+                draw(session)
+                return
+            return  # tap on the slider panel body: consumed
+    if bt_open and _bt_panel:
+        px0, py0, px1, py1 = _bt_panel
+        if px0 <= event.x <= px1 and py0 <= event.y <= py1:
+            log('touch bluetooth panel tap (no connect logic yet)')
+            return
+    if FOOTER and event.y >= 800 - FOOTER_H:
+        # The bottom bar is its own touch zone: taps on widgets
+        # there are consumed, never a cancel/commit of the
+        # switcher session. The volume widget toggles its slider.
+        name = next((n for (x0, y0, x1, y1, n) in FOOTER_RECTS
+                     if x0 <= event.x <= x1 and y0 <= event.y <= y1), 'bar')
+        if name == 'volume':
+            if volume_open:
+                volume_open = False
+                flush_volume()
+            else:
+                bt_open = False
+                refresh_volume()
+                volume_open = True
+            log('touch footer tap: volume slider ->', volume_open)
+            draw(session)
+        elif name == 'bluetooth':
+            if bt_open:
+                bt_open = False
+            else:
+                if volume_open:
+                    volume_open = False
+                    flush_volume()
+                _bt_state(force=True)
+                bt_open = True
+            log('touch footer tap: bluetooth panel ->', bt_open)
+            draw(session)
+        else:
+            log('touch footer tap:', name)
         return
     for (x0, y0, x1, y1, idx) in ROW_RECTS:
         if x0 <= event.x <= x1 and y0 <= event.y <= y1:
@@ -1309,10 +1975,30 @@ def on_canvas_click(event):
         log('touch outside panel -> cancel')
         end_session(commit=False)
 
+def on_slider_motion(event):
+    global _vol_drag
+    if not _vol_drag or session is None or _slider_track is None:
+        return
+    tx0, tx1, tcy = _slider_track
+    apply_volume((event.x - tx0) * 100 / (tx1 - tx0))
+    draw(session)
+
+def on_slider_release(event):
+    global _vol_drag, _vol_last_pct, _vol_pending
+    if _vol_drag:
+        _vol_drag = False
+        if volume_pct is not None and volume_pct != _vol_last_pct:
+            _send_volume(volume_pct, volume_muted)
+            _vol_last_pct = volume_pct
+            _vol_pending = False
+            log('volume slider released at', volume_pct, '%')
+
 cv.bind('<Button-1>', on_canvas_click)
+cv.bind('<B1-Motion>', on_slider_motion)
+cv.bind('<ButtonRelease-1>', on_slider_release)
 
 def poll_events():
-    global session, alt_down, shift_down, meta_down_at, meta_other, _footer_stamp
+    global session, alt_down, shift_down, meta_down_at, meta_other, _footer_stamp, volume_open, _focus_stolen, bt_open
     try:
         while True:
             devname, name, val = ev_queue.get_nowait()
@@ -1354,7 +2040,7 @@ def poll_events():
                 elif val == 0:
                     alt_devices.discard(devname)
                 alt_down = bool(alt_devices)
-                if val == 0 and not alt_down and session is not None and not session.sticky:
+                if val == 0 and not alt_down and session is not None and not session.sticky and not _focus_stolen:
                     end_session(commit=True)
                 continue
             if name in ('LSHIFT', 'RSHIFT'):
@@ -1379,6 +2065,33 @@ def poll_events():
                 continue
             # --- session keys ---
             if session is not None and val in (1, 2):
+                if _focus_stolen:
+                    # Switcher is hidden behind Steam's OSD right
+                    # now: ignore session keys instead of letting
+                    # a blind Enter/Esc/Tab close or cycle it.
+                    continue
+                if volume_open and name in ('LEFT', 'RIGHT', 'UP', 'DOWN'):
+                    refresh_volume()
+                    if volume_pct is not None:
+                        apply_volume(volume_pct + (5 if name in ('RIGHT', 'UP') else -5))
+                        draw(session)
+                    continue
+                if volume_open and name == 'ESC':
+                    volume_open = False
+                    flush_volume()
+                    draw(session)
+                    continue
+                if volume_open and name == 'ENTER':
+                    # Enter closes the volume slider; it must not
+                    # commit the app switch while adjusting.
+                    volume_open = False
+                    flush_volume()
+                    draw(session)
+                    continue
+                if bt_open and name in ('ESC', 'ENTER'):
+                    bt_open = False
+                    draw(session)
+                    continue
                 if name == 'TAB':
                     step = -1 if shift_down else 1
                     session.sel = (session.sel + step) % len(session.apps)
@@ -1419,6 +2132,7 @@ def cleanup(*_):
                 set_baselayer(cur)
     except Exception as e:
         log('cleanup err', e)
+    unsuppress_volume_overlay()
     try:
         root.destroy()
     except Exception:
@@ -1432,6 +2146,9 @@ signal.signal(signal.SIGINT, cleanup)
 threading.Thread(target=evdev_supervisor, daemon=True).start()
 threading.Thread(target=touch_supervisor, daemon=True).start()
 threading.Thread(target=mru_thread, daemon=True).start()
+# Prime the SteamUI audio-store lookup in the background so the
+# first switcher session does not pay the webpack scan latency.
+threading.Thread(target=_ensure_audio_store, daemon=True).start()
 mru_push(focused_app())
 log('daemon ready. FOCUSABLE_APPS =', focusable_apps())
 root.after(25, poll_events)
