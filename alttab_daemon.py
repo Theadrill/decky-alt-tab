@@ -101,32 +101,44 @@ KEYS = {
 REV = {v: k for k, v in KEYS.items()}
 ev_queue = queue.Queue()
 
-def evdev_worker(path):
+def evdev_worker(path, seen=None):
+    # `seen` is the supervisor's set of already-started paths. It is
+    # cleaned up on exit so a device that disconnects/reconnects
+    # (Bluetooth sleep, battery swap) on the same node path gets a
+    # fresh worker instead of being skipped forever.
     try:
-        dev = InputDevice(path)
-    except Exception as e:
-        log('evdev open fail', path, e)
-        return
-    log('evdev listening:', path, dev.name)
-    try:
-        for ev in dev.read_loop():
-            if ev.type == ecodes.EV_KEY:
-                if ev.code in REV:
-                    if ev.value != 2:
-                        log('ev', dev.name[:24], REV[ev.code], ev.value)
-                    ev_queue.put((dev.name, REV[ev.code], ev.value))  # 1 press, 2 repeat, 0 release
-                elif ev.value == 1:
-                    # Unlisted key (letters, F-keys...): only matters as
-                    # "another key was pressed" while Meta is held, so a
-                    # Meta+key chord (e.g. Fn+F5 on compact keyboards,
-                    # whose Fn emits LMETA) is not mistaken for a lone
-                    # Super tap. Silent unless Meta is down (no log spam
-                    # while typing).
-                    if meta_down_at is not None:
-                        log('ev', dev.name[:24], 'OTHER:' + ecodes.KEY.get(ev.code, str(ev.code)))
-                    ev_queue.put((dev.name, 'OTHER', 1))
-    except Exception as e:
-        log('evdev loop end', path, e)
+        try:
+            dev = InputDevice(path)
+        except Exception as e:
+            log('evdev open fail', path, e)
+            return
+        log('evdev listening:', path, dev.name)
+        try:
+            for ev in dev.read_loop():
+                if ev.type == ecodes.EV_KEY:
+                    if ev.code in REV:
+                        if ev.value != 2:
+                            log('ev', dev.name[:24], REV[ev.code], ev.value)
+                        ev_queue.put((dev.name, REV[ev.code], ev.value))  # 1 press, 2 repeat, 0 release
+                    elif ev.value == 1:
+                        # Unlisted key (letters, F-keys...): only matters as
+                        # "another key was pressed" while Meta is held, so a
+                        # Meta+key chord (e.g. Fn+F5 on compact keyboards,
+                        # whose Fn emits LMETA) is not mistaken for a lone
+                        # Super tap. Silent unless Meta is down (no log spam
+                        # while typing).
+                        if meta_down_at is not None:
+                            log('ev', dev.name[:24], 'OTHER:' + ecodes.KEY.get(ev.code, str(ev.code)))
+                        ev_queue.put((dev.name, 'OTHER', 1))
+        except Exception as e:
+            log('evdev loop end', path, e)
+    finally:
+        if seen is not None:
+            seen.discard(path)
+            try:
+                seen.discard(os.path.realpath(path))
+            except Exception:
+                pass
 
 def is_keyboard(path):
     try:
@@ -155,7 +167,7 @@ def evdev_supervisor():
             if is_keyboard(path):
                 seen.add(path)
                 seen.add(real)
-                threading.Thread(target=evdev_worker, args=(path,), daemon=True).start()
+                threading.Thread(target=evdev_worker, args=(path, seen), daemon=True).start()
         time.sleep(5)
 
 # ---------------- touchscreen edge gestures ----------------
@@ -522,11 +534,17 @@ def fetch_theme_palette():
             ('last good palette' if _PALETTE_CACHE['pal'] else 'defaults'), e)
         return _PALETTE_CACHE['pal'] or DEFAULT_PALETTE
 
-def touch_worker(path):
+def touch_worker(path, seen=None):
     try:
         dev = InputDevice(path)
     except Exception as e:
         log('touch open fail', path, e, '(needs read access: see README udev rule)')
+        if seen is not None:
+            seen.discard(path)
+            try:
+                seen.discard(os.path.realpath(path))
+            except Exception:
+                pass
         return
     log('touch listening:', path, dev.name, 'gesture=', GESTURE_MODE)
     try:
@@ -595,6 +613,12 @@ def touch_worker(path):
                         ev_queue.put((dev.name, 'TOUCH', 1))
     except Exception as e:
         log('touch loop end', path, e)
+    if seen is not None:
+        seen.discard(path)
+        try:
+            seen.discard(os.path.realpath(path))
+        except Exception:
+            pass
 
 def touch_supervisor():
     if GESTURE_MODE == 'off' and not MENU_GESTURES:
@@ -621,7 +645,7 @@ def touch_supervisor():
             seen.add(path)
             seen.add(real)
         for path, _real, _name in cands[:1]:
-            threading.Thread(target=touch_worker, args=(path,), daemon=True).start()
+            threading.Thread(target=touch_worker, args=(path, seen), daemon=True).start()
         time.sleep(5)
 
 # ---------------- MRU tracker ----------------
