@@ -24,7 +24,12 @@ from the same mechanisms the Steam client itself uses:
   touch gesture: the daemon watches the FTS3528 multitouch node
   read-only and opens the switcher on an Android/iOS-style edge swipe
   (by default, swipe up from the bottom-center edge; selectable in the
-  menu). This needs a one-time udev rule so the `deck` user can read
+  menu). It can also open the Steam menus themselves — swipe from the
+  middle of the left edge for the main (Steam) menu, from the middle
+  of the right edge for Quick Access — by calling the SteamUI
+  `MenuStore` (`OpenMainMenu` / `OpenQuickAccessMenu`) over the local
+  CDP endpoint, the same internal API the physical buttons use (no
+  virtual gamepad). This needs a one-time udev rule so the `deck` user can read
   the touchscreen node — the node is root:input 0660 by default and
   logind does not grant `uaccess` ACLs for touchscreens in the
   gamescope session:

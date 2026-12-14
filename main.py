@@ -36,7 +36,10 @@ import decky
 #  - zone_px:    height/size in pixels of the edge/corner activation
 #               area where the gesture is born (the travel distance
 #               inside it is fixed in the daemon). Bigger = easier
-#               to trigger.
+#               to trigger;
+#  - menu_gestures: left/right-center edge swipes open the Steam
+#               (main) menu / Quick Access menu via the SteamUI
+#               MenuStore over CDP (see alttab_daemon.cdp_open_menu).
 #               Needs read access to the FTS3528 evdev node (see the
 #               udev rule in the repo README); without it the daemon
 #               logs the failure and the gesture simply stays inert.
@@ -51,6 +54,7 @@ class _DaemonManager:
         self.thumb_ttl = 300
         self.gesture = "bottom"
         self.zone_px = 50
+        self.menu_gestures = True
         self.last_error = ""
         self._last_start = 0.0
 
@@ -66,7 +70,7 @@ class _DaemonManager:
         return os.path.join(self._settings_dir(), "settings.json")
 
     def _load_settings(self):
-        s = {"enabled": True, "layout": "thumbs", "thumb_ttl": 300, "gesture": "bottom", "zone_px": 50}
+        s = {"enabled": True, "layout": "thumbs", "thumb_ttl": 300, "gesture": "bottom", "zone_px": 50, "menu_gestures": True}
         try:
             with open(self._settings_path()) as f:
                 data = json.load(f)
@@ -90,6 +94,7 @@ class _DaemonManager:
             self.zone_px = max(40, min(260, int(s["zone_px"])))
         except Exception:
             self.zone_px = 50
+        self.menu_gestures = bool(s["menu_gestures"])
         return s
 
     def _save_settings(self):
@@ -102,6 +107,7 @@ class _DaemonManager:
                         "thumb_ttl": int(self.thumb_ttl),
                         "gesture": self.gesture,
                         "zone_px": int(self.zone_px),
+                        "menu_gestures": bool(self.menu_gestures),
                     },
                     f,
                 )
@@ -163,6 +169,7 @@ class _DaemonManager:
         env["ALTTAB_THUMB_TTL"] = str(int(self.thumb_ttl))
         env["ALTTAB_GESTURE"] = self.gesture
         env["ALTTAB_ZONE_PX"] = str(int(self.zone_px))
+        env["ALTTAB_MENU_GESTURES"] = "1" if self.menu_gestures else "0"
         env.setdefault("HOME", "/home/deck")
         xauth = "/home/deck/.Xauthority"
         if os.path.exists(xauth):
@@ -182,12 +189,13 @@ class _DaemonManager:
             self._last_start = time.time()
             self._save_settings()
             decky.logger.info(
-                "Alt+Tab Switcher daemon started (pid %s, layout=%s ttl=%s gesture=%s zone=%s)",
+                "Alt+Tab Switcher daemon started (pid %s, layout=%s ttl=%s gesture=%s zone=%s menus=%s)",
                 self.proc.pid,
                 self.layout,
                 self.thumb_ttl,
                 self.gesture,
                 self.zone_px,
+                self.menu_gestures,
             )
         except Exception as e:
             self.last_error = str(e)
@@ -231,6 +239,7 @@ class _DaemonManager:
             "thumb_ttl": int(self.thumb_ttl),
             "gesture": self.gesture,
             "zone_px": int(self.zone_px),
+            "menu_gestures": bool(self.menu_gestures),
             "touch_ok": self._touch_ok(),
             "error": self.last_error,
         }
@@ -264,7 +273,7 @@ class Plugin:
             _manager.stop()
         return _manager.status()
 
-    async def set_settings(self, layout: str, thumb_ttl: int, gesture: str = "bottom", zone_px: int = 50):
+    async def set_settings(self, layout: str, thumb_ttl: int, gesture: str = "bottom", zone_px: int = 50, menu_gestures: bool = True):
         if layout in ("list", "thumbs"):
             _manager.layout = layout
         try:
@@ -277,6 +286,7 @@ class Plugin:
             _manager.zone_px = max(40, min(260, int(zone_px)))
         except Exception:
             pass
+        _manager.menu_gestures = bool(menu_gestures)
         _manager._save_settings()
         if _manager.enabled:
             _manager.restart()

@@ -11,14 +11,20 @@ Mechanism (proven on-device):
   writing the chosen appid first, then restoring the rest.
 - Super tap: sticky version of the switcher (Enter commits, Esc cancels).
 """
+import base64
 import glob
+import http.client
+import json
 import os
 import queue
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 
 os.environ['DISPLAY'] = ':1'
 APPID = '777001'
@@ -36,6 +42,10 @@ try:
     ZONE_PX = max(40, min(400, int(os.environ.get('ALTTAB_ZONE_PX', '50'))))
 except Exception:
     ZONE_PX = 50
+# Edge swipes for the Steam menus: left-center -> Steam (main) menu,
+# right-center -> Quick Access (Options) menu, invoked through the
+# SteamUI MenuStore via CDP (no virtual gamepad involved).
+MENU_GESTURES = os.environ.get('ALTTAB_MENU_GESTURES', '0') == '1'
 
 logf = open(LOG_PATH, 'a', buffering=1)
 def log(*a):
@@ -198,6 +208,141 @@ def gesture_triggered(zone, start, sx, sy):
         return inw >= TRAVEL_PX
     return False
 
+def menu_zone(sx, sy):
+    # Left/right-center edge strips for the Steam menus. Strip width
+    # is ZONE_PX (the same menu slider as the switcher gesture);
+    # vertical band is the middle of the screen.
+    if not (300 <= sy <= 500):
+        return None
+    if sx < ZONE_PX:
+        return 'ML'
+    if sx > 1280 - ZONE_PX:
+        return 'MR'
+    return None
+
+def _ws_send_frame(sock, opcode, payload):
+    header = bytearray([0x80 | opcode])
+    mask = os.urandom(4)
+    ln = len(payload)
+    if ln < 126:
+        header.append(0x80 | ln)
+    elif ln < 65536:
+        header.append(0x80 | 126)
+        header += struct.pack('!H', ln)
+    else:
+        header.append(0x80 | 127)
+        header += struct.pack('!Q', ln)
+    header += mask
+    masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+    sock.sendall(bytes(header) + masked)
+
+def _recv_exact(sock, n):
+    buf = b''
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError('websocket closed')
+        buf += chunk
+    return buf
+
+def _ws_recv_frame(sock):
+    payload = bytearray()
+    while True:
+        h = _recv_exact(sock, 2)
+        fin = h[0] & 0x80
+        opcode = h[0] & 0x0f
+        masked = h[1] & 0x80
+        ln = h[1] & 0x7f
+        if ln == 126:
+            ln = struct.unpack('!H', _recv_exact(sock, 2))[0]
+        elif ln == 127:
+            ln = struct.unpack('!Q', _recv_exact(sock, 8))[0]
+        mask = _recv_exact(sock, 4) if masked else None
+        data = _recv_exact(sock, ln) if ln else b''
+        if mask:
+            data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+        if opcode == 9:  # ping -> pong
+            _ws_send_frame(sock, 0x8a, data)
+            continue
+        if opcode == 8:
+            raise EOFError('websocket close frame')
+        if opcode in (1, 2, 0):
+            payload += data
+            if fin:
+                return bytes(payload)
+
+def _cdp_evaluate(expr):
+    """Evaluate JS in the SharedJSContext CDP target via a minimal
+    WebSocket client (system python3 has no websockets module)."""
+    conn = http.client.HTTPConnection('127.0.0.1', 8080, timeout=5)
+    conn.request('GET', '/json/list')
+    resp = conn.getresponse()
+    targets = json.loads(resp.read().decode('utf-8', 'ignore'))
+    conn.close()
+    wsurl = None
+    for t in targets:
+        if t.get('title') == 'SharedJSContext' and t.get('webSocketDebuggerUrl'):
+            wsurl = t['webSocketDebuggerUrl']
+            break
+    if not wsurl:
+        raise RuntimeError('SharedJSContext CDP target not found')
+    u = urllib.parse.urlparse(wsurl)
+    path = u.path + (('?' + u.query) if u.query else '')
+    sock = socket.create_connection((u.hostname, u.port or 8080), timeout=5)
+    try:
+        sock.settimeout(5)
+        key = base64.b64encode(os.urandom(16)).decode()
+        req = ('GET %s HTTP/1.1\r\nHost: %s:%s\r\nUpgrade: websocket\r\n'
+               'Connection: Upgrade\r\nSec-WebSocket-Key: %s\r\n'
+               'Sec-WebSocket-Version: 13\r\n\r\n') % (path, u.hostname, u.port or 8080, key)
+        sock.sendall(req.encode())
+        buf = b''
+        while b'\r\n\r\n' not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise EOFError('websocket handshake closed')
+            buf += chunk
+        if b' 101 ' not in buf.split(b'\r\n', 1)[0]:
+            raise RuntimeError('websocket handshake failed: %r' % buf[:80])
+        mid = [0]
+        def send(method, params):
+            mid[0] += 1
+            _ws_send_frame(sock, 0x81, json.dumps(
+                {'id': mid[0], 'method': method, 'params': params}).encode())
+            return mid[0]
+        def wait_for(want):
+            while True:
+                msg = json.loads(_ws_recv_frame(sock).decode('utf-8', 'ignore'))
+                if msg.get('id') == want:
+                    return msg
+        send('Runtime.enable', {})
+        wait_for(mid[0])
+        rid = send('Runtime.evaluate', {'expression': expr, 'returnByValue': True, 'awaitPromise': True})
+        msg = wait_for(rid)
+        result = msg.get('result', {}).get('result', {})
+        return result.get('value', json.dumps(msg.get('result', {}))[:200])
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+def cdp_open_menu(which):
+    ms = "window.SteamUIStore&&window.SteamUIStore.ActiveWindowInstance&&window.SteamUIStore.ActiveWindowInstance.MenuStore"
+    if which == 'MAIN':
+        expr = ("(()=>{const ms=%s; if(!ms||typeof ms.OpenMainMenu!=='function') return 'no-ms';"
+                "ms.OpenMainMenu(); return 'ok';})()" % ms)
+    else:
+        expr = ("(()=>{const ms=%s; if(!ms) return 'no-ms';"
+                "if(typeof ms.OpenQuickAccessMenu==='function'){const tab=ms.m_eQuickAccessTab;"
+                "ms.OpenQuickAccessMenu(typeof tab==='number'?tab:0,true); return 'ok tab='+tab;}"
+                "if(typeof ms.OpenSideMenu==='function'){ms.OpenSideMenu(2); return 'ok side2';}"
+                "return 'no-api';})()" % ms)
+    try:
+        log('menu gesture', which, '->', _cdp_evaluate(expr))
+    except Exception as e:
+        log('menu gesture', which, 'CDP fail:', e)
+
 def touch_worker(path):
     try:
         dev = InputDevice(path)
@@ -249,15 +394,26 @@ def touch_worker(path):
                 if s['start'] is None:
                     s['start'] = (sx, sy)
                     s['zone'] = gesture_zone(sx, sy)
-                elif not s['fired'] and s['zone'] and gesture_triggered(s['zone'], s['start'], sx, sy):
-                    s['fired'] = True
-                    log('touch gesture', GESTURE_MODE, '-> open switcher')
-                    ev_queue.put((dev.name, 'TOUCH', 1))
+                    if not s['zone'] and MENU_GESTURES:
+                        s['zone'] = menu_zone(sx, sy)
+                elif not s['fired'] and s['zone']:
+                    x0, y0 = s['start']
+                    if s['zone'] in ('ML', 'MR'):
+                        horiz = (sx - x0) if s['zone'] == 'ML' else (x0 - sx)
+                        if horiz >= TRAVEL_PX and abs(sy - y0) < 220:
+                            s['fired'] = True
+                            which = 'MAIN' if s['zone'] == 'ML' else 'QA'
+                            log('touch menu gesture', s['zone'], '->', which)
+                            ev_queue.put((dev.name, 'MENU_' + which, 1))
+                    elif gesture_triggered(s['zone'], s['start'], sx, sy):
+                        s['fired'] = True
+                        log('touch gesture', GESTURE_MODE, '-> open switcher')
+                        ev_queue.put((dev.name, 'TOUCH', 1))
     except Exception as e:
         log('touch loop end', path, e)
 
 def touch_supervisor():
-    if GESTURE_MODE == 'off':
+    if GESTURE_MODE == 'off' and not MENU_GESTURES:
         return
     seen = set()
     while True:
@@ -871,6 +1027,17 @@ def poll_events():
     try:
         while True:
             devname, name, val = ev_queue.get_nowait()
+            # --- touch edge gestures for the Steam menus (CDP) ---
+            if name in ('MENU_MAIN', 'MENU_QA'):
+                if val == 1 and session is None:
+                    fa = focused_app()
+                    if fa not in (None, '769', APPID):
+                        threading.Thread(target=cdp_open_menu,
+                                         args=('MAIN' if name == 'MENU_MAIN' else 'QA',),
+                                         daemon=True).start()
+                    else:
+                        log('menu gesture ignored (focused=%s)' % fa)
+                continue
             # --- touch edge gesture: open sticky switcher ---
             if name == 'TOUCH':
                 if val == 1 and session is None:
