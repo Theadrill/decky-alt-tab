@@ -31,8 +31,9 @@ from the same mechanisms the Steam client itself uses:
   themes that only define their own variables (e.g. `--glassui-*`)
   are followed as well, with their translucent colors composited to
   solids (Tk has no backdrop blur or per-pixel alpha). Without theme
-  variables it falls back to a built-in palette. The sample is cached
-  for 60 s and refreshed lazily when the switcher opens.
+  variables it falls back to a built-in palette. Variables are
+  sampled fresh each time the switcher opens (with a short timeout
+  and last-good fallback), so theme changes apply on the next open.
 - Key events are read from `/dev/input` event nodes in listen-only mode
   (no grabbing, no virtual devices). The same applies to the optional
   touch gesture: the daemon watches the FTS3528 multitouch node

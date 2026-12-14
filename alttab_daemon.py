@@ -287,11 +287,11 @@ def _ws_recv_frame(sock):
             if fin:
                 return bytes(payload)
 
-def _cdp_evaluate(expr, title_sub='SharedJSContext'):
+def _cdp_evaluate(expr, title_sub='SharedJSContext', timeout=5):
     """Evaluate JS in a CDP page target (matched by title substring)
     via a minimal WebSocket client (system python3 has no websockets
     module)."""
-    conn = http.client.HTTPConnection('127.0.0.1', 8080, timeout=5)
+    conn = http.client.HTTPConnection('127.0.0.1', 8080, timeout=timeout)
     conn.request('GET', '/json/list')
     resp = conn.getresponse()
     targets = json.loads(resp.read().decode('utf-8', 'ignore'))
@@ -305,9 +305,9 @@ def _cdp_evaluate(expr, title_sub='SharedJSContext'):
         raise RuntimeError('CDP target %r not found' % title_sub)
     u = urllib.parse.urlparse(wsurl)
     path = u.path + (('?' + u.query) if u.query else '')
-    sock = socket.create_connection((u.hostname, u.port or 8080), timeout=5)
+    sock = socket.create_connection((u.hostname, u.port or 8080), timeout=timeout)
     try:
-        sock.settimeout(5)
+        sock.settimeout(timeout)
         key = base64.b64encode(os.urandom(16)).decode()
         req = ('GET %s HTTP/1.1\r\nHost: %s:%s\r\nUpgrade: websocket\r\n'
                'Connection: Upgrade\r\nSec-WebSocket-Key: %s\r\n'
@@ -374,8 +374,8 @@ def cdp_open_menu(which):
 # greyneutral surfaces, light text ramp), sampled from the Big
 # Picture page over CDP and mapped onto our palette roles. Any
 # missing/unparsable value falls back to the built-in palette, so
-# without a custom theme nothing changes. Fetched lazily at session
-# open and cached for 60s.
+# without a custom theme nothing changes. Sampled fresh at every
+# session open (short timeout, last-good fallback).
 DEFAULT_PALETTE = {
     'bg': '#101216', 'panel': '#23262f', 'panel_edge': '#4a5064',
     'card': '#1d2027', 'card_sel': '#2c3140', 'card_edge': '#3a3f4d',
@@ -499,25 +499,28 @@ _PALETTE_EXPR = (
 )
 
 def fetch_theme_palette():
-    now = time.time()
-    if _PALETTE_CACHE['pal'] is not None and now - _PALETTE_CACHE['ts'] < 60:
-        return _PALETTE_CACHE['pal']
-    pal = DEFAULT_PALETTE
+    # Sampled fresh on every session open (the CSS Loader applies
+    # themes instantly, so the switcher picks them up on the next
+    # open). The CDP round-trip is loopback-cheap; a short timeout
+    # plus last-good fallback guards against a wedged endpoint
+    # delaying the switcher.
     try:
-        raw = _cdp_evaluate(_PALETTE_EXPR, 'Big Picture')
+        raw = _cdp_evaluate(_PALETTE_EXPR, 'Big Picture', timeout=1.5)
         vars = json.loads(raw) if isinstance(raw, str) else raw
-        if isinstance(vars, dict) and vars:
-            pal = _build_palette(vars)
+        if not isinstance(vars, dict) or not vars:
+            raise RuntimeError('empty palette vars')
+        pal = _build_palette(vars)
+        sig = tuple(sorted(pal.items()))
+        if sig != _PALETTE_CACHE['sig']:
+            log('theme palette accent=%s panel=%s bg=%s text=%s' %
+                (pal['accent'], pal['panel'], pal['bg'], pal['text_title']))
+            _PALETTE_CACHE['sig'] = sig
+        _PALETTE_CACHE['pal'] = pal
+        return pal
     except Exception as e:
-        log('theme palette fetch failed, using defaults:', e)
-    sig = tuple(sorted(pal.items()))
-    if sig != _PALETTE_CACHE['sig']:
-        log('theme palette accent=%s panel=%s bg=%s text=%s' %
-            (pal['accent'], pal['panel'], pal['bg'], pal['text_title']))
-        _PALETTE_CACHE['sig'] = sig
-    _PALETTE_CACHE['pal'] = pal
-    _PALETTE_CACHE['ts'] = now
-    return pal
+        log('theme palette fetch failed, using %s:' %
+            ('last good palette' if _PALETTE_CACHE['pal'] else 'defaults'), e)
+        return _PALETTE_CACHE['pal'] or DEFAULT_PALETTE
 
 def touch_worker(path):
     try:
