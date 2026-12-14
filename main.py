@@ -28,8 +28,15 @@ import decky
 #  - enabled:   master toggle for the daemon;
 #  - layout:    "thumbs" (thumbnail grid) or "list" (icon+name rows);
 #  - thumb_ttl: seconds before re-taking an app's thumbnail (per-app
-#               timer; only used in thumbs layout).
-# Changing layout/ttl restarts the daemon with the new env vars.
+#               timer; only used in thumbs layout);
+#  - gesture:   touchscreen edge gesture that opens the switcher:
+#               "bottom" (swipe up from bottom-center edge, Android/
+#               iOS-style home gesture), "top" (swipe down from
+#               top-center), "corners-swipe", "corners-tap", "off".
+#               Needs read access to the FTS3528 evdev node (see the
+#               udev rule in the repo README); without it the daemon
+#               logs the failure and the gesture simply stays inert.
+# Changing layout/ttl/gesture restarts the daemon with the new env vars.
 
 
 class _DaemonManager:
@@ -38,6 +45,7 @@ class _DaemonManager:
         self.enabled = False
         self.layout = "thumbs"
         self.thumb_ttl = 300
+        self.gesture = "bottom"
         self.last_error = ""
         self._last_start = 0.0
 
@@ -53,7 +61,7 @@ class _DaemonManager:
         return os.path.join(self._settings_dir(), "settings.json")
 
     def _load_settings(self):
-        s = {"enabled": True, "layout": "thumbs", "thumb_ttl": 300}
+        s = {"enabled": True, "layout": "thumbs", "thumb_ttl": 300, "gesture": "bottom"}
         try:
             with open(self._settings_path()) as f:
                 data = json.load(f)
@@ -69,6 +77,10 @@ class _DaemonManager:
             self.thumb_ttl = max(0, int(s["thumb_ttl"]))
         except Exception:
             self.thumb_ttl = 300
+        if s["gesture"] in ("off", "bottom", "top", "corners-swipe", "corners-tap"):
+            self.gesture = s["gesture"]
+        else:
+            self.gesture = "bottom"
         return s
 
     def _save_settings(self):
@@ -79,6 +91,7 @@ class _DaemonManager:
                         "enabled": bool(self.enabled),
                         "layout": self.layout,
                         "thumb_ttl": int(self.thumb_ttl),
+                        "gesture": self.gesture,
                     },
                     f,
                 )
@@ -109,6 +122,24 @@ class _DaemonManager:
     def _running(self):
         return bool(self.proc is not None and self.proc.poll() is None)
 
+    def _touch_ok(self):
+        # True when we can read the FTS3528 touchscreen evdev node
+        # (udev rule from the README makes it group "deck"). Node
+        # numbers vary between boots, so match by sysfs device name.
+        import glob as _glob
+
+        for path in _glob.glob("/dev/input/event[0-9]*"):
+            try:
+                name_path = os.path.join(
+                    os.path.dirname(os.path.realpath(path)), "device", "name"
+                )
+                with open(name_path) as f:
+                    if "FTS3528" in f.read() and os.access(path, os.R_OK):
+                        return True
+            except Exception:
+                continue
+        return False
+
     # -- lifecycle ------------------------------------------------------------
     def start(self):
         if self._running():
@@ -120,6 +151,7 @@ class _DaemonManager:
         env["ALTTAB_LOG"] = self._log_path()
         env["ALTTAB_LAYOUT"] = self.layout
         env["ALTTAB_THUMB_TTL"] = str(int(self.thumb_ttl))
+        env["ALTTAB_GESTURE"] = self.gesture
         env.setdefault("HOME", "/home/deck")
         xauth = "/home/deck/.Xauthority"
         if os.path.exists(xauth):
@@ -139,10 +171,11 @@ class _DaemonManager:
             self._last_start = time.time()
             self._save_settings()
             decky.logger.info(
-                "Alt+Tab Switcher daemon started (pid %s, layout=%s ttl=%s)",
+                "Alt+Tab Switcher daemon started (pid %s, layout=%s ttl=%s gesture=%s)",
                 self.proc.pid,
                 self.layout,
                 self.thumb_ttl,
+                self.gesture,
             )
         except Exception as e:
             self.last_error = str(e)
@@ -184,6 +217,8 @@ class _DaemonManager:
             "pid": self.proc.pid if running else 0,
             "layout": self.layout,
             "thumb_ttl": int(self.thumb_ttl),
+            "gesture": self.gesture,
+            "touch_ok": self._touch_ok(),
             "error": self.last_error,
         }
 
@@ -216,13 +251,15 @@ class Plugin:
             _manager.stop()
         return _manager.status()
 
-    async def set_settings(self, layout: str, thumb_ttl: int):
+    async def set_settings(self, layout: str, thumb_ttl: int, gesture: str = "bottom"):
         if layout in ("list", "thumbs"):
             _manager.layout = layout
         try:
             _manager.thumb_ttl = max(0, int(thumb_ttl))
         except Exception:
             pass
+        if gesture in ("off", "bottom", "top", "corners-swipe", "corners-tap"):
+            _manager.gesture = gesture
         _manager._save_settings()
         if _manager.enabled:
             _manager.restart()

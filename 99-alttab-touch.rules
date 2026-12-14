@@ -1,0 +1,6 @@
+# decky-alt-tab: let the deck user read the FTS3528 touchscreen evdev
+# node (listen-only) so the daemon can watch for edge-swipe gestures.
+# The node defaults to group "input" mode 0660 and logind does not
+# grant uaccess ACLs for touchscreens in the gamescope session, so the
+# node is made group "deck" (mode 0660) instead.
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="FTS3528*", GROUP="deck", MODE="0660"

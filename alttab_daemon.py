@@ -23,6 +23,8 @@ import time
 os.environ['DISPLAY'] = ':1'
 APPID = '777001'
 LOG_PATH = os.environ.get('ALTTAB_LOG', '/tmp/opencode/alttab-daemon.log')
+# Touch edge gesture: off | bottom | top | corners-swipe | corners-tap
+GESTURE_MODE = os.environ.get('ALTTAB_GESTURE', 'off').lower()
 
 logf = open(LOG_PATH, 'a', buffering=1)
 def log(*a):
@@ -75,10 +77,21 @@ def evdev_worker(path):
     log('evdev listening:', path, dev.name)
     try:
         for ev in dev.read_loop():
-            if ev.type == ecodes.EV_KEY and ev.code in REV:
-                if ev.value != 2:
-                    log('ev', dev.name[:24], REV[ev.code], ev.value)
-                ev_queue.put((dev.name, REV[ev.code], ev.value))  # 1 press, 2 repeat, 0 release
+            if ev.type == ecodes.EV_KEY:
+                if ev.code in REV:
+                    if ev.value != 2:
+                        log('ev', dev.name[:24], REV[ev.code], ev.value)
+                    ev_queue.put((dev.name, REV[ev.code], ev.value))  # 1 press, 2 repeat, 0 release
+                elif ev.value == 1:
+                    # Unlisted key (letters, F-keys...): only matters as
+                    # "another key was pressed" while Meta is held, so a
+                    # Meta+key chord (e.g. Fn+F5 on compact keyboards,
+                    # whose Fn emits LMETA) is not mistaken for a lone
+                    # Super tap. Silent unless Meta is down (no log spam
+                    # while typing).
+                    if meta_down_at is not None:
+                        log('ev', dev.name[:24], 'OTHER:' + ecodes.KEY.get(ev.code, str(ev.code)))
+                    ev_queue.put((dev.name, 'OTHER', 1))
     except Exception as e:
         log('evdev loop end', path, e)
 
@@ -110,6 +123,150 @@ def evdev_supervisor():
                 seen.add(path)
                 seen.add(real)
                 threading.Thread(target=evdev_worker, args=(path,), daemon=True).start()
+        time.sleep(5)
+
+# ---------------- touchscreen edge gestures ----------------
+# Read-only evdev (no grab) on the multitouch node: the same touch
+# still reaches the app underneath until gamescope paints our window,
+# whereupon the rest of that contact is dropped by gamescope (it was
+# begun on the previous surface). Screen mapping measured on the
+# FTS3528: sx from ABS_MT_POSITION_Y (0..1280), sy from ABS_MT_POSITION_X
+# inverted (0..800). The node is discovered by MT capabilities, never
+# by number (event numbers differ between boots).
+
+def touchscreen_name(path):
+    """Device name if this node is a multitouch touchscreen, else None."""
+    try:
+        dev = InputDevice(path)
+        try:
+            # absinfo() raises for unsupported axes (capabilities()
+            # returns (code, AbsInfo) tuples for EV_ABS in this
+            # python-evdev version, so test by probing instead).
+            dev.absinfo(ecodes.ABS_MT_POSITION_X)
+            dev.absinfo(ecodes.ABS_MT_POSITION_Y)
+            dev.absinfo(ecodes.ABS_MT_TRACKING_ID)
+            ok = ecodes.BTN_TOUCH in dev.capabilities().get(ecodes.EV_KEY, [])
+        except Exception:
+            ok = False
+        name = dev.name if ok else None
+        dev.close()
+        return name
+    except Exception:
+        return None
+
+def gesture_zone(sx, sy):
+    if GESTURE_MODE == 'bottom':
+        return 'B' if (sy >= 690 and 440 <= sx <= 840) else None
+    if GESTURE_MODE == 'top':
+        return 'T' if (sy <= 110 and 440 <= sx <= 840) else None
+    if GESTURE_MODE in ('corners-swipe', 'corners-tap'):
+        cx = 'L' if sx < 110 else ('R' if sx > 1170 else None)
+        cy = 'T' if sy < 110 else ('B' if sy > 690 else None)
+        return (cx + cy) if (cx and cy) else None
+    return None
+
+def gesture_triggered(zone, start, sx, sy):
+    x0, y0 = start
+    if GESTURE_MODE == 'bottom':
+        return (y0 - sy) >= 70 and abs(sx - x0) < 220
+    if GESTURE_MODE == 'top':
+        return (sy - y0) >= 70 and abs(sx - x0) < 220
+    if GESTURE_MODE == 'corners-swipe':
+        if zone == 'LT':
+            inw = (sx - x0) + (sy - y0)
+        elif zone == 'RB':
+            inw = (x0 - sx) + (y0 - sy)
+        elif zone == 'LB':
+            inw = (sx - x0) + (y0 - sy)
+        else:  # RT
+            inw = (x0 - sx) + (sy - y0)
+        return inw >= 70
+    return False
+
+def touch_worker(path):
+    try:
+        dev = InputDevice(path)
+    except Exception as e:
+        log('touch open fail', path, e, '(needs read access: see README udev rule)')
+        return
+    log('touch listening:', path, dev.name, 'gesture=', GESTURE_MODE)
+    try:
+        max_x = dev.absinfo(ecodes.ABS_MT_POSITION_X).max or 800
+        max_y = dev.absinfo(ecodes.ABS_MT_POSITION_Y).max or 1280
+    except Exception:
+        max_x, max_y = 800, 1280
+    slots = {}
+    cur_slot = 0
+    try:
+        for ev in dev.read_loop():
+            if ev.type != ecodes.EV_ABS:
+                continue
+            if ev.code == ecodes.ABS_MT_SLOT:
+                cur_slot = ev.value
+            elif ev.code == ecodes.ABS_MT_TRACKING_ID:
+                if ev.value >= 0:
+                    slots[cur_slot] = {'t': time.time(), 'mtx': None, 'mty': None,
+                                       'sx': None, 'sy': None, 'start': None,
+                                       'zone': None, 'fired': False}
+                else:
+                    s = slots.pop(cur_slot, None)
+                    if (s and GESTURE_MODE == 'corners-tap' and s['zone'] and not s['fired']
+                            and s['sx'] is not None and time.time() - s['t'] < 0.35):
+                        dx = abs(s['sx'] - s['start'][0])
+                        dy = abs(s['sy'] - s['start'][1])
+                        if dx + dy < 40:
+                            s['fired'] = True
+                            log('touch gesture corners-tap -> open switcher')
+                            ev_queue.put((dev.name, 'TOUCH', 1))
+            elif ev.code in (ecodes.ABS_MT_POSITION_X, ecodes.ABS_MT_POSITION_Y):
+                s = slots.get(cur_slot)
+                if s is None:
+                    continue
+                if ev.code == ecodes.ABS_MT_POSITION_X:
+                    s['mtx'] = ev.value
+                else:
+                    s['mty'] = ev.value
+                if s['mtx'] is None or s['mty'] is None:
+                    continue
+                sx = round(s['mty'] * 1280 / max_y)
+                sy = round((max_x - s['mtx']) * 800 / max_x)
+                s['sx'], s['sy'] = sx, sy
+                if s['start'] is None:
+                    s['start'] = (sx, sy)
+                    s['zone'] = gesture_zone(sx, sy)
+                elif not s['fired'] and s['zone'] and gesture_triggered(s['zone'], s['start'], sx, sy):
+                    s['fired'] = True
+                    log('touch gesture', GESTURE_MODE, '-> open switcher')
+                    ev_queue.put((dev.name, 'TOUCH', 1))
+    except Exception as e:
+        log('touch loop end', path, e)
+
+def touch_supervisor():
+    if GESTURE_MODE == 'off':
+        return
+    seen = set()
+    while True:
+        cands = []
+        for path in sorted(glob.glob('/dev/input/event[0-9]*')):
+            try:
+                real = os.path.realpath(path)
+            except Exception:
+                real = path
+            if path in seen or real in seen:
+                continue
+            name = touchscreen_name(path)
+            if name:
+                cands.append((path, real, name))
+        # The FTS3528 HID exposes a second "... UNKNOWN" node with the
+        # same MT caps; prefer the real touchscreen node when present.
+        # Mark every candidate seen so lesser nodes don't get started
+        # as fallbacks on the next scan.
+        cands.sort(key=lambda c: ('UNKNOWN' in c[2], c[0]))
+        for path, real, _name in cands:
+            seen.add(path)
+            seen.add(real)
+        for path, _real, _name in cands[:1]:
+            threading.Thread(target=touch_worker, args=(path,), daemon=True).start()
         time.sleep(5)
 
 # ---------------- MRU tracker ----------------
@@ -503,8 +660,9 @@ def focusable_apps():
 
 # ---------------- session state ----------------
 class Session:
-    def __init__(self, sticky):
+    def __init__(self, sticky, via_touch=False):
         self.sticky = sticky
+        self.via_touch = via_touch
         self.saved = read_cardinal_root('GAMESCOPECTRL_BASELAYER_APPID')
         self.current = focused_app()
         hist = mru_snapshot()
@@ -567,6 +725,7 @@ shift_down = False
 alt_devices = set()
 shift_devices = set()
 meta_down_at = None
+meta_other = False
 
 NAME_FONT = tkfont.Font(family='Sans', size=22)
 NAME_FONT16 = tkfont.Font(family='Sans', size=16)
@@ -597,7 +756,7 @@ def draw(sess):
         panel_h = 90 + n * row_h + 30
         y0 = (800 - panel_h) // 2
         cv.create_rectangle(240, y0, 1040, y0 + panel_h, fill='#23262f', outline='#4a5064', width=3)
-        title = 'Alternar janela' + ('  (Enter confirma, Esc cancela)' if sess.sticky else '  (solte o Alt para trocar)')
+        title = 'Alternar janela' + ('  (toque em um app para trocar)' if sess.via_touch else ('  (Enter confirma, Esc cancela)' if sess.sticky else '  (solte o Alt para trocar)'))
         cv.create_text(640, y0 + 45, text=title, fill='#e8eaf0', font=('Sans', 22, 'bold'))
         for i, appid in enumerate(sess.apps):
             y = y0 + 90 + i * row_h
@@ -628,7 +787,7 @@ def draw(sess):
     px = (1280 - panel_w) // 2
     py = (800 - panel_h) // 2
     cv.create_rectangle(px, py, px + panel_w, py + panel_h, fill='#23262f', outline='#4a5064', width=3)
-    title = 'Alternar janela' + ('  (Enter confirma, Esc cancela)' if sess.sticky else '  (solte o Alt para trocar)')
+    title = 'Alternar janela' + ('  (toque em um app para trocar)' if sess.via_touch else ('  (Enter confirma, Esc cancela)' if sess.sticky else '  (solte o Alt para trocar)'))
     cv.create_text(640, py + 32, text=title, fill='#e8eaf0', font=('Sans', 22, 'bold'))
     for i, appid in enumerate(sess.apps):
         r, c = divmod(i, cols)
@@ -685,14 +844,33 @@ def on_canvas_click(event):
             log('touch/click row', idx, session.apps[idx] if idx < len(session.apps) else '?')
             end_session(commit=True)
             return
+    if session.via_touch:
+        # Tap outside the panel cancels a touch-opened session.
+        log('touch outside panel -> cancel')
+        end_session(commit=False)
 
 cv.bind('<Button-1>', on_canvas_click)
 
 def poll_events():
-    global session, alt_down, shift_down, meta_down_at
+    global session, alt_down, shift_down, meta_down_at, meta_other
     try:
         while True:
             devname, name, val = ev_queue.get_nowait()
+            # --- touch edge gesture: open sticky switcher ---
+            if name == 'TOUCH':
+                if val == 1 and session is None:
+                    fa = focused_app()
+                    if fa not in (None, '769', APPID) and focusable_apps():
+                        session = Session(sticky=True, via_touch=True)
+                    else:
+                        log('touch gesture ignored (focused=%s)' % fa)
+                continue
+            # Any key pressed while Meta is held makes it a chord, not a
+            # lone Super tap (compact keyboards send Fn as LMETA).
+            if meta_down_at is not None and val == 1 and name not in ('LMETA', 'RMETA'):
+                meta_other = True
+            if name == 'OTHER':
+                continue
             # --- modifiers tracking (per device: multiple keyboards) ---
             if name in ('LALT', 'RALT'):
                 if val == 1:
@@ -713,10 +891,11 @@ def poll_events():
             if name in ('LMETA', 'RMETA'):
                 if val == 1:
                     meta_down_at = time.time()
+                    meta_other = False
                 elif val == 0 and meta_down_at is not None:
                     dt = time.time() - meta_down_at
                     meta_down_at = None
-                    if dt < 0.35 and not alt_down:
+                    if dt < 0.35 and not alt_down and not meta_other:
                         if session is None:
                             session = Session(sticky=True)
                         else:
@@ -770,6 +949,7 @@ signal.signal(signal.SIGTERM, cleanup)
 signal.signal(signal.SIGINT, cleanup)
 
 threading.Thread(target=evdev_supervisor, daemon=True).start()
+threading.Thread(target=touch_supervisor, daemon=True).start()
 threading.Thread(target=mru_thread, daemon=True).start()
 mru_push(focused_app())
 log('daemon ready. FOCUSABLE_APPS =', focusable_apps())

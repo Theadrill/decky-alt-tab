@@ -20,7 +20,27 @@ from the same mechanisms the Steam client itself uses:
   current app. Committing writes the chosen appid first — exactly how
   the Steam client switches apps from its home menu.
 - Key events are read from `/dev/input` event nodes in listen-only mode
-  (no grabbing, no virtual devices). Thumbnails are `XGetImage`
+  (no grabbing, no virtual devices). The same applies to the optional
+  touch gesture: the daemon watches the FTS3528 multitouch node
+  read-only and opens the switcher on an Android/iOS-style edge swipe
+  (by default, swipe up from the bottom-center edge; selectable in the
+  menu). This needs a one-time udev rule so the `deck` user can read
+  the touchscreen node — the node is root:input 0660 by default and
+  logind does not grant `uaccess` ACLs for touchscreens in the
+  gamescope session:
+
+  ```sh
+  sudo cp 99-alttab-touch.rules /etc/udev/rules.d/
+  sudo udevadm control --reload-rules
+  sudo udevadm trigger --subsystem-match=input --action=change
+  ```
+
+  The rule makes the node group `deck` (0660). Without it, the
+  gesture simply stays inert (keyboard switching is unaffected); the
+  plugin menu reports "touch gesture unavailable" in that case.
+  Reinstall the rule after a SteamOS update if the node loses group
+  `deck` (`ls -l /dev/input/event*` should show `root deck` for the
+  FTS3528 node). Thumbnails are `XGetImage`
   snapshots taken when the switcher opens; icons come from
   `_NET_WM_ICON`, the Steam library cache, the freedesktop icon theme
   (by `WM_CLASS`), or the shortcut's `shortcuts.vdf` icon matched by
@@ -45,15 +65,9 @@ previous baselayer order.
 
 ## Roadmap
 
-- Touch gesture to summon the switcher without the keyboard (decided
-  2026-12-13): Android/iOS-style edge swipe — by default, swipe up from
-  the bottom-center edge; selectable in the plugin menu (top-center
-  swipe down, corner swipes, or corner tap). Detection reads the
-  FTS3528 touchscreen evdev node in listen-only mode (no grabbing),
-  which needs a one-time udev `uaccess` rule
-  (`/etc/udev/rules.d/99-alttab-touch.rules`) so logind grants the
-  active user read access; pending verification that the ACL is
-  granted automatically after a reboot.
+- Nothing here right now — the touch edge gesture (bottom/top edge
+  swipe, corner swipe/tap, selectable in the menu) is implemented;
+  see "How it works" for the one-time udev rule it needs.
 
 ## Credits
 

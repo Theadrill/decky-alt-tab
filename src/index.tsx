@@ -9,12 +9,14 @@ interface Status {
   pid: number;
   layout: string;
   thumb_ttl: number;
+  gesture: string;
+  touch_ok: boolean;
   error: string;
 }
 
 const getStatus = callable<[], Status>("get_status");
 const setEnabled = callable<[enabled: boolean], Status>("set_enabled");
-const setSettings = callable<[layout: string, thumb_ttl: number], Status>("set_settings");
+const setSettings = callable<[layout: string, thumb_ttl: number, gesture: string], Status>("set_settings");
 
 // All switching logic lives in the backend-managed daemon (alttab_daemon.py):
 // it listens to the physical keyboard via evdev and paints its own window
@@ -47,9 +49,9 @@ function Content() {
     } catch {}
   };
 
-  const applySettings = async (layout: string, ttl: number) => {
+  const applySettings = async (layout: string, ttl: number, gesture: string) => {
     try {
-      setStatus(await setSettings(layout, ttl));
+      setStatus(await setSettings(layout, ttl, gesture));
     } catch {}
   };
 
@@ -58,11 +60,12 @@ function Content() {
     if (ttlTimer.current) window.clearTimeout(ttlTimer.current);
     ttlTimer.current = window.setTimeout(() => {
       setTtlLocal(null);
-      void applySettings(status?.layout ?? "thumbs", v);
+      void applySettings(status?.layout ?? "thumbs", v, status?.gesture ?? "bottom");
     }, 600);
   };
 
   const layout = status?.layout ?? "thumbs";
+  const gesture = status?.gesture ?? "bottom";
   const ttlValue = ttlLocal ?? status?.thumb_ttl ?? 300;
 
   return (
@@ -70,7 +73,7 @@ function Content() {
       <PanelSectionRow>
         <ToggleField
           label="Enable Alt+Tab switcher"
-          description="Windows-style Alt+Tab with live thumbnails in Game Mode: hold Alt, Tab to cycle, release to switch. Super opens the switcher too (Enter confirms, Esc cancels). Physical keyboard required."
+          description="Windows-style Alt+Tab with live thumbnails in Game Mode: hold Alt, Tab to cycle, release to switch. Super opens the switcher too (Enter confirms, Esc cancels). The touch gesture below can open it as well. Physical keyboard required for Alt+Tab."
           checked={!!status?.enabled}
           onChange={onToggle}
         />
@@ -84,7 +87,23 @@ function Content() {
           ]}
           selectedOption={layout}
           disabled={!status?.enabled}
-          onChange={(o) => void applySettings(o.data as string, status?.thumb_ttl ?? 300)}
+          onChange={(o) => void applySettings(o.data as string, status?.thumb_ttl ?? 300, gesture)}
+        />
+      </PanelSectionRow>
+      <PanelSectionRow>
+        <DropdownItem
+          label="Touch gesture"
+          description="Swipe up from the bottom edge (like Android/iOS home) opens the switcher; tap an app to switch, tap outside to cancel. Needs the one-time udev rule from the README."
+          rgOptions={[
+            { data: "bottom", label: "Swipe up (bottom edge)" },
+            { data: "top", label: "Swipe down (top edge)" },
+            { data: "corners-swipe", label: "Swipe from a corner" },
+            { data: "corners-tap", label: "Tap a corner" },
+            { data: "off", label: "Off" },
+          ]}
+          selectedOption={gesture}
+          disabled={!status?.enabled}
+          onChange={(o) => void applySettings(layout, status?.thumb_ttl ?? 300, o.data as string)}
         />
       </PanelSectionRow>
       <PanelSectionRow>
@@ -107,7 +126,10 @@ function Content() {
             : !status.enabled
               ? "Disabled" + (status.error ? ` (last error: ${status.error})` : "")
               : status.running
-                ? `Running (PID ${status.pid})`
+                ? `Running (PID ${status.pid})` +
+                  (status.gesture !== "off" && !status.touch_ok
+                    ? " — touch gesture unavailable (udev rule missing, see README)"
+                    : "")
                 : "Enabled but daemon not running" + (status.error ? ` — ${status.error}` : "")}
         </div>
       </PanelSectionRow>
