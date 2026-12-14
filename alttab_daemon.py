@@ -33,9 +33,9 @@ GESTURE_MODE = os.environ.get('ALTTAB_GESTURE', 'off').lower()
 # start closer to the edge.
 TRAVEL_PX = 20
 try:
-    ZONE_PX = max(40, min(400, int(os.environ.get('ALTTAB_ZONE_PX', '110'))))
+    ZONE_PX = max(40, min(400, int(os.environ.get('ALTTAB_ZONE_PX', '50'))))
 except Exception:
-    ZONE_PX = 110
+    ZONE_PX = 50
 
 logf = open(LOG_PATH, 'a', buffering=1)
 def log(*a):

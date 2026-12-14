@@ -70,7 +70,7 @@ function Content() {
     if (ttlTimer.current) window.clearTimeout(ttlTimer.current);
     ttlTimer.current = window.setTimeout(() => {
       void (async () => {
-        await applySettings(status?.layout ?? "thumbs", v, status?.gesture ?? "bottom", status?.zone_px ?? 110);
+        await applySettings(status?.layout ?? "thumbs", v, status?.gesture ?? "bottom", status?.zone_px ?? 50);
         setTtlLocal(null);
       })();
     }, 600);
@@ -90,7 +90,7 @@ function Content() {
   const layout = status?.layout ?? "thumbs";
   const gesture = status?.gesture ?? "bottom";
   const ttlValue = ttlLocal ?? status?.thumb_ttl ?? 300;
-  const zoneValue = zoneLocal ?? status?.zone_px ?? 110;
+  const zoneValue = zoneLocal ?? status?.zone_px ?? 50;
 
   return (
     <PanelSection title="Alt+Tab Switcher">

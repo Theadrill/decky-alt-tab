@@ -50,7 +50,7 @@ class _DaemonManager:
         self.layout = "thumbs"
         self.thumb_ttl = 300
         self.gesture = "bottom"
-        self.zone_px = 110
+        self.zone_px = 50
         self.last_error = ""
         self._last_start = 0.0
 
@@ -66,7 +66,7 @@ class _DaemonManager:
         return os.path.join(self._settings_dir(), "settings.json")
 
     def _load_settings(self):
-        s = {"enabled": True, "layout": "thumbs", "thumb_ttl": 300, "gesture": "bottom", "zone_px": 110}
+        s = {"enabled": True, "layout": "thumbs", "thumb_ttl": 300, "gesture": "bottom", "zone_px": 50}
         try:
             with open(self._settings_path()) as f:
                 data = json.load(f)
@@ -89,7 +89,7 @@ class _DaemonManager:
         try:
             self.zone_px = max(40, min(260, int(s["zone_px"])))
         except Exception:
-            self.zone_px = 110
+            self.zone_px = 50
         return s
 
     def _save_settings(self):
@@ -264,7 +264,7 @@ class Plugin:
             _manager.stop()
         return _manager.status()
 
-    async def set_settings(self, layout: str, thumb_ttl: int, gesture: str = "bottom", zone_px: int = 110):
+    async def set_settings(self, layout: str, thumb_ttl: int, gesture: str = "bottom", zone_px: int = 50):
         if layout in ("list", "thumbs"):
             _manager.layout = layout
         try:
