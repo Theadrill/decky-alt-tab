@@ -33,8 +33,10 @@ import decky
 #               "bottom" (swipe up from bottom-center edge, Android/
 #               iOS-style home gesture), "top" (swipe down from
 #               top-center), "corners-swipe", "corners-tap", "off";
-#  - gesture_px: pixels the finger must travel from the edge/corner
-#               before the gesture fires (user-tunable sensitivity).
+#  - zone_px:    height/size in pixels of the edge/corner activation
+#               area where the gesture is born (the travel distance
+#               inside it is fixed in the daemon). Bigger = easier
+#               to trigger.
 #               Needs read access to the FTS3528 evdev node (see the
 #               udev rule in the repo README); without it the daemon
 #               logs the failure and the gesture simply stays inert.
@@ -48,7 +50,7 @@ class _DaemonManager:
         self.layout = "thumbs"
         self.thumb_ttl = 300
         self.gesture = "bottom"
-        self.gesture_px = 70
+        self.zone_px = 110
         self.last_error = ""
         self._last_start = 0.0
 
@@ -64,7 +66,7 @@ class _DaemonManager:
         return os.path.join(self._settings_dir(), "settings.json")
 
     def _load_settings(self):
-        s = {"enabled": True, "layout": "thumbs", "thumb_ttl": 300, "gesture": "bottom", "gesture_px": 70}
+        s = {"enabled": True, "layout": "thumbs", "thumb_ttl": 300, "gesture": "bottom", "zone_px": 110}
         try:
             with open(self._settings_path()) as f:
                 data = json.load(f)
@@ -85,9 +87,9 @@ class _DaemonManager:
         else:
             self.gesture = "bottom"
         try:
-            self.gesture_px = max(10, min(300, int(s["gesture_px"])))
+            self.zone_px = max(40, min(260, int(s["zone_px"])))
         except Exception:
-            self.gesture_px = 70
+            self.zone_px = 110
         return s
 
     def _save_settings(self):
@@ -99,7 +101,7 @@ class _DaemonManager:
                         "layout": self.layout,
                         "thumb_ttl": int(self.thumb_ttl),
                         "gesture": self.gesture,
-                        "gesture_px": int(self.gesture_px),
+                        "zone_px": int(self.zone_px),
                     },
                     f,
                 )
@@ -160,7 +162,7 @@ class _DaemonManager:
         env["ALTTAB_LAYOUT"] = self.layout
         env["ALTTAB_THUMB_TTL"] = str(int(self.thumb_ttl))
         env["ALTTAB_GESTURE"] = self.gesture
-        env["ALTTAB_GESTURE_PX"] = str(int(self.gesture_px))
+        env["ALTTAB_ZONE_PX"] = str(int(self.zone_px))
         env.setdefault("HOME", "/home/deck")
         xauth = "/home/deck/.Xauthority"
         if os.path.exists(xauth):
@@ -180,12 +182,12 @@ class _DaemonManager:
             self._last_start = time.time()
             self._save_settings()
             decky.logger.info(
-                "Alt+Tab Switcher daemon started (pid %s, layout=%s ttl=%s gesture=%s px=%s)",
+                "Alt+Tab Switcher daemon started (pid %s, layout=%s ttl=%s gesture=%s zone=%s)",
                 self.proc.pid,
                 self.layout,
                 self.thumb_ttl,
                 self.gesture,
-                self.gesture_px,
+                self.zone_px,
             )
         except Exception as e:
             self.last_error = str(e)
@@ -228,7 +230,7 @@ class _DaemonManager:
             "layout": self.layout,
             "thumb_ttl": int(self.thumb_ttl),
             "gesture": self.gesture,
-            "gesture_px": int(self.gesture_px),
+            "zone_px": int(self.zone_px),
             "touch_ok": self._touch_ok(),
             "error": self.last_error,
         }
@@ -262,7 +264,7 @@ class Plugin:
             _manager.stop()
         return _manager.status()
 
-    async def set_settings(self, layout: str, thumb_ttl: int, gesture: str = "bottom", gesture_px: int = 70):
+    async def set_settings(self, layout: str, thumb_ttl: int, gesture: str = "bottom", zone_px: int = 110):
         if layout in ("list", "thumbs"):
             _manager.layout = layout
         try:
@@ -272,7 +274,7 @@ class Plugin:
         if gesture in ("off", "bottom", "top", "corners-swipe", "corners-tap"):
             _manager.gesture = gesture
         try:
-            _manager.gesture_px = max(10, min(300, int(gesture_px)))
+            _manager.zone_px = max(40, min(260, int(zone_px)))
         except Exception:
             pass
         _manager._save_settings()

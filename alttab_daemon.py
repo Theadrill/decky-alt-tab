@@ -25,12 +25,17 @@ APPID = '777001'
 LOG_PATH = os.environ.get('ALTTAB_LOG', '/tmp/opencode/alttab-daemon.log')
 # Touch edge gesture: off | bottom | top | corners-swipe | corners-tap
 GESTURE_MODE = os.environ.get('ALTTAB_GESTURE', 'off').lower()
-# Pixels the finger must travel from the edge/corner before firing
-# (vertical distance for bottom/top, Manhattan-inward for corners).
+# Travel (px) the finger must move inside the activation area before
+# firing (vertical for bottom/top, Manhattan-inward for corners).
+# Fixed by design: the user-facing tuning knob is the size of the
+# activation area itself (ALTTAB_ZONE_PX, menu slider) — a taller
+# area is easier to trigger from, a shorter one demands the finger
+# start closer to the edge.
+TRAVEL_PX = 20
 try:
-    GESTURE_PX = max(0, int(os.environ.get('ALTTAB_GESTURE_PX', '70')))
+    ZONE_PX = max(40, min(400, int(os.environ.get('ALTTAB_ZONE_PX', '110'))))
 except Exception:
-    GESTURE_PX = 70
+    ZONE_PX = 110
 
 logf = open(LOG_PATH, 'a', buffering=1)
 def log(*a):
@@ -161,22 +166,26 @@ def touchscreen_name(path):
         return None
 
 def gesture_zone(sx, sy):
+    # ZONE_PX is the activation-area size in pixels from the relevant
+    # edge(s); the bottom/top modes additionally require the central
+    # horizontal band (400..880) so vertical scrolls starting mid-
+    # screen don't arm the gesture.
     if GESTURE_MODE == 'bottom':
-        return 'B' if (sy >= 690 and 400 <= sx <= 880) else None
+        return 'B' if (sy >= 800 - ZONE_PX and 400 <= sx <= 880) else None
     if GESTURE_MODE == 'top':
-        return 'T' if (sy <= 110 and 400 <= sx <= 880) else None
+        return 'T' if (sy < ZONE_PX and 400 <= sx <= 880) else None
     if GESTURE_MODE in ('corners-swipe', 'corners-tap'):
-        cx = 'L' if sx < 110 else ('R' if sx > 1170 else None)
-        cy = 'T' if sy < 110 else ('B' if sy > 690 else None)
+        cx = 'L' if sx < ZONE_PX else ('R' if sx > 1280 - ZONE_PX else None)
+        cy = 'T' if sy < ZONE_PX else ('B' if sy > 800 - ZONE_PX else None)
         return (cx + cy) if (cx and cy) else None
     return None
 
 def gesture_triggered(zone, start, sx, sy):
     x0, y0 = start
     if GESTURE_MODE == 'bottom':
-        return (y0 - sy) >= GESTURE_PX and abs(sx - x0) < 220
+        return (y0 - sy) >= TRAVEL_PX and abs(sx - x0) < 220
     if GESTURE_MODE == 'top':
-        return (sy - y0) >= GESTURE_PX and abs(sx - x0) < 220
+        return (sy - y0) >= TRAVEL_PX and abs(sx - x0) < 220
     if GESTURE_MODE == 'corners-swipe':
         if zone == 'LT':
             inw = (sx - x0) + (sy - y0)
@@ -186,7 +195,7 @@ def gesture_triggered(zone, start, sx, sy):
             inw = (sx - x0) + (y0 - sy)
         else:  # RT
             inw = (x0 - sx) + (sy - y0)
-        return inw >= GESTURE_PX
+        return inw >= TRAVEL_PX
     return False
 
 def touch_worker(path):

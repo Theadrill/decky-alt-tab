@@ -10,14 +10,14 @@ interface Status {
   layout: string;
   thumb_ttl: number;
   gesture: string;
-  gesture_px: number;
+  zone_px: number;
   touch_ok: boolean;
   error: string;
 }
 
 const getStatus = callable<[], Status>("get_status");
 const setEnabled = callable<[enabled: boolean], Status>("set_enabled");
-const setSettings = callable<[layout: string, thumb_ttl: number, gesture: string, gesture_px: number], Status>("set_settings");
+const setSettings = callable<[layout: string, thumb_ttl: number, gesture: string, zone_px: number], Status>("set_settings");
 
 // All switching logic lives in the backend-managed daemon (alttab_daemon.py):
 // it listens to the physical keyboard via evdev and paints its own window
@@ -27,8 +27,8 @@ function Content() {
   const [status, setStatus] = useState<Status | null>(null);
   const [ttlLocal, setTtlLocal] = useState<number | null>(null);
   const ttlTimer = useRef<number | null>(null);
-  const [pxLocal, setPxLocal] = useState<number | null>(null);
-  const pxTimer = useRef<number | null>(null);
+  const [zoneLocal, setZoneLocal] = useState<number | null>(null);
+  const zoneTimer = useRef<number | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -52,9 +52,9 @@ function Content() {
     } catch {}
   };
 
-  const applySettings = async (layout: string, ttl: number, gesture: string, px: number) => {
+  const applySettings = async (layout: string, ttl: number, gesture: string, zone: number) => {
     try {
-      const s = await setSettings(layout, ttl, gesture, px);
+      const s = await setSettings(layout, ttl, gesture, zone);
       setStatus(s);
       return s;
     } catch {
@@ -70,19 +70,19 @@ function Content() {
     if (ttlTimer.current) window.clearTimeout(ttlTimer.current);
     ttlTimer.current = window.setTimeout(() => {
       void (async () => {
-        await applySettings(status?.layout ?? "thumbs", v, status?.gesture ?? "bottom", status?.gesture_px ?? 70);
+        await applySettings(status?.layout ?? "thumbs", v, status?.gesture ?? "bottom", status?.zone_px ?? 110);
         setTtlLocal(null);
       })();
     }, 600);
   };
 
-  const onPxChange = (v: number) => {
-    setPxLocal(v);
-    if (pxTimer.current) window.clearTimeout(pxTimer.current);
-    pxTimer.current = window.setTimeout(() => {
+  const onZoneChange = (v: number) => {
+    setZoneLocal(v);
+    if (zoneTimer.current) window.clearTimeout(zoneTimer.current);
+    zoneTimer.current = window.setTimeout(() => {
       void (async () => {
         await applySettings(status?.layout ?? "thumbs", status?.thumb_ttl ?? 300, status?.gesture ?? "bottom", v);
-        setPxLocal(null);
+        setZoneLocal(null);
       })();
     }, 600);
   };
@@ -90,7 +90,7 @@ function Content() {
   const layout = status?.layout ?? "thumbs";
   const gesture = status?.gesture ?? "bottom";
   const ttlValue = ttlLocal ?? status?.thumb_ttl ?? 300;
-  const pxValue = pxLocal ?? status?.gesture_px ?? 70;
+  const zoneValue = zoneLocal ?? status?.zone_px ?? 110;
 
   return (
     <PanelSection title="Alt+Tab Switcher">
@@ -111,7 +111,7 @@ function Content() {
           ]}
           selectedOption={layout}
           disabled={!status?.enabled}
-          onChange={(o) => void applySettings(o.data as string, status?.thumb_ttl ?? 300, gesture, pxValue)}
+          onChange={(o) => void applySettings(o.data as string, status?.thumb_ttl ?? 300, gesture, zoneValue)}
         />
       </PanelSectionRow>
       <PanelSectionRow>
@@ -127,20 +127,20 @@ function Content() {
           ]}
           selectedOption={gesture}
           disabled={!status?.enabled}
-          onChange={(o) => void applySettings(layout, status?.thumb_ttl ?? 300, o.data as string, pxValue)}
+          onChange={(o) => void applySettings(layout, status?.thumb_ttl ?? 300, o.data as string, zoneValue)}
         />
       </PanelSectionRow>
       <PanelSectionRow>
         <SliderField
-          label="Gesture distance"
-          description="Pixels the finger must travel from the edge/corner before the switcher opens. Lower = more sensitive."
-          value={pxValue}
-          min={10}
-          max={300}
+          label="Activation area height"
+          description="Height in pixels of the edge/corner area where the gesture starts. Bigger = easier to trigger."
+          value={zoneValue}
+          min={40}
+          max={260}
           step={5}
           showValue={true}
-          disabled={!status?.enabled || gesture === "off" || gesture === "corners-tap"}
-          onChange={onPxChange}
+          disabled={!status?.enabled || gesture === "off"}
+          onChange={onZoneChange}
         />
       </PanelSectionRow>
       <PanelSectionRow>
