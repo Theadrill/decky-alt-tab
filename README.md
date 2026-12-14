@@ -25,6 +25,11 @@ from the same mechanisms the Steam client itself uses:
   gamescope (SteamControlled strategy) paints our window instead of the
   current app. Committing writes the chosen appid first — exactly how
   the Steam client switches apps from its home menu.
+- Colors follow the Steam client's CSS custom properties (accent
+  ramp, greyneutral surfaces, text ramp) sampled over CDP, so
+  Decky/CSS-Loader themes recolor the switcher too. Without theme
+  variables it falls back to a built-in palette. The sample is cached
+  for 60 s and refreshed lazily when the switcher opens.
 - Key events are read from `/dev/input` event nodes in listen-only mode
   (no grabbing, no virtual devices). The same applies to the optional
   touch gesture: the daemon watches the FTS3528 multitouch node

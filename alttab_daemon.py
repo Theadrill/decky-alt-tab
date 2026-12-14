@@ -17,6 +17,7 @@ import http.client
 import json
 import os
 import queue
+import re
 import signal
 import socket
 import struct
@@ -286,9 +287,10 @@ def _ws_recv_frame(sock):
             if fin:
                 return bytes(payload)
 
-def _cdp_evaluate(expr):
-    """Evaluate JS in the SharedJSContext CDP target via a minimal
-    WebSocket client (system python3 has no websockets module)."""
+def _cdp_evaluate(expr, title_sub='SharedJSContext'):
+    """Evaluate JS in a CDP page target (matched by title substring)
+    via a minimal WebSocket client (system python3 has no websockets
+    module)."""
     conn = http.client.HTTPConnection('127.0.0.1', 8080, timeout=5)
     conn.request('GET', '/json/list')
     resp = conn.getresponse()
@@ -296,11 +298,11 @@ def _cdp_evaluate(expr):
     conn.close()
     wsurl = None
     for t in targets:
-        if t.get('title') == 'SharedJSContext' and t.get('webSocketDebuggerUrl'):
+        if title_sub in (t.get('title') or '') and t.get('webSocketDebuggerUrl'):
             wsurl = t['webSocketDebuggerUrl']
             break
     if not wsurl:
-        raise RuntimeError('SharedJSContext CDP target not found')
+        raise RuntimeError('CDP target %r not found' % title_sub)
     u = urllib.parse.urlparse(wsurl)
     path = u.path + (('?' + u.query) if u.query else '')
     sock = socket.create_connection((u.hostname, u.port or 8080), timeout=5)
@@ -365,6 +367,114 @@ def cdp_open_menu(which):
         log('menu gesture', which, '->', _cdp_evaluate(expr))
     except Exception as e:
         log('menu gesture', which, 'CDP fail:', e)
+
+# ---------------- Steam theme palette ----------------
+# The switcher follows the Steam client's CSS custom properties (the
+# same variables Decky/CSS-Loader themes override: accent ramp,
+# greyneutral surfaces, light text ramp), sampled from the Big
+# Picture page over CDP and mapped onto our palette roles. Any
+# missing/unparsable value falls back to the built-in palette, so
+# without a custom theme nothing changes. Fetched lazily at session
+# open and cached for 60s.
+DEFAULT_PALETTE = {
+    'bg': '#101216', 'panel': '#23262f', 'panel_edge': '#4a5064',
+    'card': '#1d2027', 'card_sel': '#2c3140', 'card_edge': '#3a3f4d',
+    'accent': '#6ea8ff', 'text_title': '#e8eaf0', 'text_name': '#c9cedb',
+    'text_sel': '#ffffff', 'text_muted': '#8a90a3', 'sel_row': '#3b4a73',
+}
+_PALETTE_CACHE = {'ts': 0.0, 'pal': None, 'sig': None}
+
+def _norm_color(v):
+    if not v or not isinstance(v, str):
+        return None
+    v = v.strip().lower()
+    named = {'white': '#ffffff', 'black': '#000000'}
+    if v in named:
+        return named[v]
+    m = re.match(r'#([0-9a-f]{6})$', v)
+    if m:
+        return '#' + m.group(1)
+    m = re.match(r'#([0-9a-f]{3})$', v)
+    if m:
+        return '#' + ''.join(c * 2 for c in m.group(1))
+    m = re.match(r'rgba?\(([^)]+)\)', v) or re.match(r'^(\d+)\s*,\s*(\d+)\s*,\s*(\d+)$', v)
+    if m:
+        try:
+            parts = [p.strip().rstrip('%') for p in m.group(1).split(',')][:3]
+            rgb = [max(0, min(255, int(float(p)))) for p in parts]
+            return '#%02x%02x%02x' % tuple(rgb)
+        except Exception:
+            return None
+    return None
+
+def _mix(c1, c2, t):
+    # t = fraction of c1
+    def rgb(c):
+        return tuple(int(c[i:i + 2], 16) for i in (1, 3, 5))
+    a, b = rgb(c1), rgb(c2)
+    return '#%02x%02x%02x' % tuple(round(a[i] * t + b[i] * (1 - t)) for i in range(3))
+
+def _build_palette(vars):
+    P = dict(DEFAULT_PALETTE)
+    def take(key, *names):
+        for n in names:
+            c = _norm_color(vars.get(n))
+            if c:
+                P[key] = c
+                return
+    take('accent', '--virtualmenu-accent', '--color-accent-8', '--color-accent-9')
+    take('panel', '--color-greyneutral-6')
+    take('panel_edge', '--color-greyneutral-8')
+    take('card', '--color-greyneutral-4')
+    take('card_edge', '--color-greyneutral-7')
+    take('bg', '--color-greyneutral-2')
+    take('text_title', '--color-text-light-title')
+    take('text_name', '--color-text-light-subtitle')
+    take('text_muted', '--color-text-body-description')
+    # Derived tints from accent + surfaces.
+    try:
+        P['sel_row'] = _mix(P['accent'], P['panel'], 0.38)
+        P['card_sel'] = _mix(P['accent'], P['card'], 0.25)
+    except Exception:
+        pass
+    return P
+
+_PALETTE_EXPR = (
+    "JSON.stringify((()=>{const cs=getComputedStyle(document.documentElement);"
+    "const g=n=>cs.getPropertyValue(n).trim();return {"
+    "'--virtualmenu-accent':g('--virtualmenu-accent'),"
+    "'--color-accent-8':g('--color-accent-8'),'--color-accent-9':g('--color-accent-9'),"
+    "'--color-greyneutral-2':g('--color-greyneutral-2'),"
+    "'--color-greyneutral-4':g('--color-greyneutral-4'),"
+    "'--color-greyneutral-6':g('--color-greyneutral-6'),"
+    "'--color-greyneutral-7':g('--color-greyneutral-7'),"
+    "'--color-greyneutral-8':g('--color-greyneutral-8'),"
+    "'--color-text-light-title':g('--color-text-light-title'),"
+    "'--color-text-light-subtitle':g('--color-text-light-subtitle'),"
+    "'--color-text-body-description':g('--color-text-body-description')"
+    "};})())"
+)
+
+def fetch_theme_palette():
+    now = time.time()
+    if _PALETTE_CACHE['pal'] is not None and now - _PALETTE_CACHE['ts'] < 60:
+        return _PALETTE_CACHE['pal']
+    pal = DEFAULT_PALETTE
+    try:
+        raw = _cdp_evaluate(_PALETTE_EXPR, 'Big Picture')
+        vars = json.loads(raw) if isinstance(raw, str) else raw
+        if isinstance(vars, dict) and vars:
+            pal = _build_palette(vars)
+    except Exception as e:
+        log('theme palette fetch failed, using defaults:', e)
+    sig = tuple(sorted(pal.items()))
+    if sig != _PALETTE_CACHE['sig']:
+        log('theme palette accent=%s panel=%s bg=%s text=%s' %
+            (pal['accent'], pal['panel'], pal['bg'], pal['text_title']))
+        _PALETTE_CACHE['sig'] = sig
+    _PALETTE_CACHE['pal'] = pal
+    _PALETTE_CACHE['ts'] = now
+    return pal
 
 def touch_worker(path):
     try:
@@ -899,6 +1009,7 @@ class Session:
             self.sel = (self.apps.index(self.current) + 1) % len(self.apps)
         else:
             self.sel = 0
+        self.palette = fetch_theme_palette()
         # raise our window
         set_baselayer([APPID] + self.saved)
         draw(self)
@@ -951,11 +1062,12 @@ def draw_title_text(sess, max_w):
     return fit_text(STR['title'], max_w, TITLE_FONT)
 
 def draw(sess):
+    P = sess.palette
     ROW_RECTS.clear()
     cv.delete('all')
-    cv.create_rectangle(0, 0, 1280, 800, fill='#101216')
+    cv.create_rectangle(0, 0, 1280, 800, fill=P['bg'])
     if not sess.apps:
-        cv.create_text(640, 400, text=STR['empty'], fill='#8a90a3', font=('Sans', 24))
+        cv.create_text(640, 400, text=STR['empty'], fill=P['text_muted'], font=('Sans', 24))
         root.update_idletasks()
         return
     if LAYOUT != 'thumbs':
@@ -964,14 +1076,14 @@ def draw(sess):
         row_h = 52
         panel_h = 90 + n * row_h + 30
         y0 = (800 - panel_h) // 2
-        cv.create_rectangle(240, y0, 1040, y0 + panel_h, fill='#23262f', outline='#4a5064', width=3)
-        cv.create_text(640, y0 + 45, text=draw_title_text(sess, 768), fill='#e8eaf0', font=TITLE_FONT)
+        cv.create_rectangle(240, y0, 1040, y0 + panel_h, fill=P['panel'], outline=P['panel_edge'], width=3)
+        cv.create_text(640, y0 + 45, text=draw_title_text(sess, 768), fill=P['text_title'], font=TITLE_FONT)
         for i, appid in enumerate(sess.apps):
             y = y0 + 90 + i * row_h
             name = sess.names.get(appid, 'App ' + appid)
-            fg = '#ffffff' if i == sess.sel else '#c9cedb'
+            fg = P['text_sel'] if i == sess.sel else P['text_name']
             if i == sess.sel:
-                cv.create_rectangle(260, y - 26, 1020, y + 26, fill='#3b4a73', outline='')
+                cv.create_rectangle(260, y - 26, 1020, y + 26, fill=P['sel_row'], outline='')
             img = sess.images.get(appid)
             if img is not None:
                 cv.create_text(268, y, text=('▸' if i == sess.sel else ''), fill=fg, font=('Sans', 22), anchor='w')
@@ -994,16 +1106,16 @@ def draw(sess):
     panel_h = 64 + rows * (CARD_H + GAP) - GAP + 18
     px = (1280 - panel_w) // 2
     py = (800 - panel_h) // 2
-    cv.create_rectangle(px, py, px + panel_w, py + panel_h, fill='#23262f', outline='#4a5064', width=3)
-    cv.create_text(640, py + 32, text=draw_title_text(sess, panel_w - 24), fill='#e8eaf0', font=TITLE_FONT)
+    cv.create_rectangle(px, py, px + panel_w, py + panel_h, fill=P['panel'], outline=P['panel_edge'], width=3)
+    cv.create_text(640, py + 32, text=draw_title_text(sess, panel_w - 24), fill=P['text_title'], font=TITLE_FONT)
     for i, appid in enumerate(sess.apps):
         r, c = divmod(i, cols)
         cx = px + 16 + c * (CARD_W + GAP)
         cy = py + 64 + r * (CARD_H + GAP)
         sel = (i == sess.sel)
         cv.create_rectangle(cx, cy, cx + CARD_W, cy + CARD_H,
-                            fill='#2c3140' if sel else '#1d2027',
-                            outline='#6ea8ff' if sel else '#3a3f4d', width=3 if sel else 1)
+                            fill=P['card_sel'] if sel else P['card'],
+                            outline=P['accent'] if sel else P['card_edge'], width=3 if sel else 1)
         ROW_RECTS.append((cx, cy, cx + CARD_W, cy + CARD_H, i))
         name = sess.names.get(appid, 'App ' + appid)
         thumb = sess.thumbs.get(appid)
@@ -1015,8 +1127,8 @@ def draw(sess):
             cv.create_image(cx + CARD_W // 2, cy_img, image=icon, anchor='center')
         else:
             cv.create_text(cx + CARD_W // 2, cy_img, text=('▸' if sel else '▫'),
-                           fill='#8a90a3', font=('Sans', 30), anchor='center')
-        fg = '#ffffff' if sel else '#c9cedb'
+                           fill=P['text_muted'], font=('Sans', 30), anchor='center')
+        fg = P['text_sel'] if sel else P['text_name']
         label_y = cy + 10 + THUMB_H + 26
         simg = sess.small_images.get(appid)
         if simg is not None:
