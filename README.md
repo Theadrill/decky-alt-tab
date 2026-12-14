@@ -45,8 +45,15 @@ previous baselayer order.
 
 ## Roadmap
 
-- TODO: investigate touch gestures on the Deck screen corners to summon
-  the switcher grid without the keyboard.
+- Touch gesture to summon the switcher without the keyboard (decided
+  2026-12-13): Android/iOS-style edge swipe — by default, swipe up from
+  the bottom-center edge; selectable in the plugin menu (top-center
+  swipe down, corner swipes, or corner tap). Detection reads the
+  FTS3528 touchscreen evdev node in listen-only mode (no grabbing),
+  which needs a one-time udev `uaccess` rule
+  (`/etc/udev/rules.d/99-alttab-touch.rules`) so logind grants the
+  active user read access; pending verification that the ACL is
+  granted automatically after a reboot.
 
 ## Credits
 
