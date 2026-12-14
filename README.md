@@ -27,7 +27,10 @@ from the same mechanisms the Steam client itself uses:
   the Steam client switches apps from its home menu.
 - Colors follow the Steam client's CSS custom properties (accent
   ramp, greyneutral surfaces, text ramp) sampled over CDP, so
-  Decky/CSS-Loader themes recolor the switcher too. Without theme
+  Decky/CSS-Loader themes recolor the switcher too. Glass-style
+  themes that only define their own variables (e.g. `--glassui-*`)
+  are followed as well, with their translucent colors composited to
+  solids (Tk has no backdrop blur or per-pixel alpha). Without theme
   variables it falls back to a built-in palette. The sample is cached
   for 60 s and refreshed lazily when the switcher opens.
 - Key events are read from `/dev/input` event nodes in listen-only mode

@@ -384,28 +384,38 @@ DEFAULT_PALETTE = {
 }
 _PALETTE_CACHE = {'ts': 0.0, 'pal': None, 'sig': None}
 
-def _norm_color(v):
+def _norm_color_alpha(v):
+    """Parse a CSS color to (hex, alpha) or None."""
     if not v or not isinstance(v, str):
         return None
     v = v.strip().lower()
-    named = {'white': '#ffffff', 'black': '#000000'}
+    named = {'white': ('#ffffff', 1.0), 'black': ('#000000', 1.0)}
     if v in named:
         return named[v]
     m = re.match(r'#([0-9a-f]{6})$', v)
     if m:
-        return '#' + m.group(1)
+        return ('#' + m.group(1), 1.0)
     m = re.match(r'#([0-9a-f]{3})$', v)
     if m:
-        return '#' + ''.join(c * 2 for c in m.group(1))
-    m = re.match(r'rgba?\(([^)]+)\)', v) or re.match(r'^(\d+)\s*,\s*(\d+)\s*,\s*(\d+)$', v)
+        return ('#' + ''.join(c * 2 for c in m.group(1)), 1.0)
+    m = re.match(r'rgba?\(([^)]+)\)', v) or re.match(r'^(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([0-9.]+))?$', v)
     if m:
         try:
-            parts = [p.strip().rstrip('%') for p in m.group(1).split(',')][:3]
-            rgb = [max(0, min(255, int(float(p)))) for p in parts]
-            return '#%02x%02x%02x' % tuple(rgb)
+            parts = [p.strip() for p in m.group(1).split(',')]
+            rgb = [max(0, min(255, int(float(p.rstrip('%'))))) for p in parts[:3]]
+            a = 1.0
+            if len(parts) > 3:
+                a = float(parts[3].rstrip('%'))
+                if parts[3].endswith('%'):
+                    a /= 100.0
+            return ('#%02x%02x%02x' % tuple(rgb), max(0.0, min(1.0, a)))
         except Exception:
             return None
     return None
+
+def _norm_color(v):
+    r = _norm_color_alpha(v)
+    return r[0] if r else None
 
 def _mix(c1, c2, t):
     # t = fraction of c1
@@ -431,12 +441,42 @@ def _build_palette(vars):
     take('text_title', '--color-text-light-title')
     take('text_name', '--color-text-light-subtitle')
     take('text_muted', '--color-text-body-description')
+    # Glass themes (e.g. Glass UI) don't touch the tokens above; they
+    # define their own translucent colors. Tk can't do backdrop blur
+    # or real alpha, so approximate: composite tint/fill/line over
+    # the panel/background solids.
+    glass = {}
+    for role, varname in (('tint', '--glassui-tint'), ('fill', '--glassui-fill'),
+                          ('fill_focus', '--glassui-fill-focus'), ('edge', '--glassui-edge'),
+                          ('line', '--glassui-line'), ('highlight', '--glassui-highlight')):
+        c = _norm_color_alpha(vars.get(varname))
+        if c:
+            glass[role] = c
+    derived = True
+    if glass:
+        try:
+            if 'tint' in glass:
+                P['panel'] = _mix(glass['tint'][0], P['bg'], glass['tint'][1])
+            if 'edge' in glass:
+                P['panel_edge'] = _mix(glass['edge'][0], P['panel'], glass['edge'][1])
+            if 'fill' in glass:
+                P['card'] = _mix(glass['fill'][0], P['panel'], glass['fill'][1])
+            if 'line' in glass:
+                P['card_edge'] = _mix(glass['line'][0], P['panel'], glass['line'][1])
+            if 'fill_focus' in glass:
+                P['card_sel'] = _mix(glass['fill_focus'][0], P['panel'], glass['fill_focus'][1])
+                P['sel_row'] = P['card_sel']
+                derived = False
+            P['accent'] = _mix('#ffffff', P['panel'], 0.65)
+        except Exception:
+            pass
     # Derived tints from accent + surfaces.
-    try:
-        P['sel_row'] = _mix(P['accent'], P['panel'], 0.38)
-        P['card_sel'] = _mix(P['accent'], P['card'], 0.25)
-    except Exception:
-        pass
+    if derived:
+        try:
+            P['sel_row'] = _mix(P['accent'], P['panel'], 0.38)
+            P['card_sel'] = _mix(P['accent'], P['card'], 0.25)
+        except Exception:
+            pass
     return P
 
 _PALETTE_EXPR = (
@@ -451,7 +491,10 @@ _PALETTE_EXPR = (
     "'--color-greyneutral-8':g('--color-greyneutral-8'),"
     "'--color-text-light-title':g('--color-text-light-title'),"
     "'--color-text-light-subtitle':g('--color-text-light-subtitle'),"
-    "'--color-text-body-description':g('--color-text-body-description')"
+    "'--color-text-body-description':g('--color-text-body-description'),"
+    "'--glassui-tint':g('--glassui-tint'),'--glassui-fill':g('--glassui-fill'),"
+    "'--glassui-fill-focus':g('--glassui-fill-focus'),'--glassui-edge':g('--glassui-edge'),"
+    "'--glassui-line':g('--glassui-line'),'--glassui-highlight':g('--glassui-highlight')"
     "};})())"
 )
 
