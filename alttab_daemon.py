@@ -1123,12 +1123,12 @@ def draw(sess):
         # List layout: icon + name rows (no thumbnail captures).
         n = len(sess.apps)
         row_h = 52
-        panel_h = 90 + n * row_h + 30
+        panel_h = 104 + n * row_h + 30
         y0 = (800 - panel_h) // 2
         cv.create_rectangle(240, y0, 1040, y0 + panel_h, fill=P['panel'], outline=P['panel_edge'], width=3)
         cv.create_text(640, y0 + 45, text=draw_title_text(sess, 768), fill=P['text_title'], font=TITLE_FONT)
         for i, appid in enumerate(sess.apps):
-            y = y0 + 90 + i * row_h
+            y = y0 + 104 + i * row_h
             name = sess.names.get(appid, 'App ' + appid)
             fg = P['text_sel'] if i == sess.sel else P['text_name']
             if i == sess.sel:
