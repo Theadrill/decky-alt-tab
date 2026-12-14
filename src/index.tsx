@@ -54,16 +54,25 @@ function Content() {
 
   const applySettings = async (layout: string, ttl: number, gesture: string, px: number) => {
     try {
-      setStatus(await setSettings(layout, ttl, gesture, px));
-    } catch {}
+      const s = await setSettings(layout, ttl, gesture, px);
+      setStatus(s);
+      return s;
+    } catch {
+      return undefined;
+    }
   };
 
+  // Keep the local shadow value until the backend responds: clearing
+  // it early makes the controlled slider snap back to the old value
+  // while the daemon restarts (seconds), which feels like delay.
   const onTtlChange = (v: number) => {
     setTtlLocal(v);
     if (ttlTimer.current) window.clearTimeout(ttlTimer.current);
     ttlTimer.current = window.setTimeout(() => {
-      setTtlLocal(null);
-      void applySettings(status?.layout ?? "thumbs", v, status?.gesture ?? "bottom", status?.gesture_px ?? 70);
+      void (async () => {
+        await applySettings(status?.layout ?? "thumbs", v, status?.gesture ?? "bottom", status?.gesture_px ?? 70);
+        setTtlLocal(null);
+      })();
     }, 600);
   };
 
@@ -71,8 +80,10 @@ function Content() {
     setPxLocal(v);
     if (pxTimer.current) window.clearTimeout(pxTimer.current);
     pxTimer.current = window.setTimeout(() => {
-      setPxLocal(null);
-      void applySettings(status?.layout ?? "thumbs", status?.thumb_ttl ?? 300, status?.gesture ?? "bottom", v);
+      void (async () => {
+        await applySettings(status?.layout ?? "thumbs", status?.thumb_ttl ?? 300, status?.gesture ?? "bottom", v);
+        setPxLocal(null);
+      })();
     }, 600);
   };
 

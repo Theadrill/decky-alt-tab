@@ -162,9 +162,9 @@ def touchscreen_name(path):
 
 def gesture_zone(sx, sy):
     if GESTURE_MODE == 'bottom':
-        return 'B' if (sy >= 690 and 440 <= sx <= 840) else None
+        return 'B' if (sy >= 690 and 400 <= sx <= 880) else None
     if GESTURE_MODE == 'top':
-        return 'T' if (sy <= 110 and 440 <= sx <= 840) else None
+        return 'T' if (sy <= 110 and 400 <= sx <= 880) else None
     if GESTURE_MODE in ('corners-swipe', 'corners-tap'):
         cx = 'L' if sx < 110 else ('R' if sx > 1170 else None)
         cy = 'T' if sy < 110 else ('B' if sy > 690 else None)
