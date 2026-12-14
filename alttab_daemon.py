@@ -209,9 +209,13 @@ def gesture_triggered(zone, start, sx, sy):
     return False
 
 def menu_zone(sx, sy):
-    # Left/right-center edge strips for the Steam menus. Strip width
-    # is ZONE_PX (the same menu slider as the switcher gesture);
-    # vertical band is the middle of the screen.
+    # Edge strips for the Steam menus. Strip width is ZONE_PX (the
+    # same menu slider as the switcher gesture): left/right-center
+    # strips (middle of the screen vertically) for STEAM / Quick
+    # Access, and a top-center strip (swipe down) for the Steam home
+    # (main) menu.
+    if sy < ZONE_PX and 400 <= sx <= 880:
+        return 'MT'
     if not (300 <= sy <= 500):
         return None
     if sx < ZONE_PX:
@@ -398,7 +402,12 @@ def touch_worker(path):
                         s['zone'] = menu_zone(sx, sy)
                 elif not s['fired'] and s['zone']:
                     x0, y0 = s['start']
-                    if s['zone'] in ('ML', 'MR'):
+                    if s['zone'] == 'MT':
+                        if (sy - y0) >= TRAVEL_PX and abs(sx - x0) < 220:
+                            s['fired'] = True
+                            log('touch menu gesture MT -> MAIN')
+                            ev_queue.put((dev.name, 'MENU_MAIN', 1))
+                    elif s['zone'] in ('ML', 'MR'):
                         horiz = (sx - x0) if s['zone'] == 'ML' else (x0 - sx)
                         if horiz >= TRAVEL_PX and abs(sy - y0) < 220:
                             s['fired'] = True
