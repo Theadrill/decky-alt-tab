@@ -167,12 +167,25 @@ class _DaemonManager:
 
         for path in _glob.glob("/dev/input/event[0-9]*"):
             try:
-                name_path = os.path.join(
-                    os.path.dirname(os.path.realpath(path)), "device", "name"
-                )
-                with open(name_path) as f:
-                    if "FTS3528" in f.read() and os.access(path, os.R_OK):
-                        return True
+                # The sysfs name lives at <eventN>/device/name
+                # (= the input device's name). Resolve through
+                # /sys/class/input/<node>: /dev/input/<node> is a
+                # device node, not a symlink, so realpath() on it
+                # returns itself and sibling lookups miss.
+                base = os.path.realpath(os.path.join(
+                    "/sys/class/input", os.path.basename(path)))
+                name = ""
+                for cand in (os.path.join(base, "device", "name"),
+                             os.path.join(os.path.dirname(base), "name")):
+                    try:
+                        with open(cand) as f:
+                            name = f.read()
+                        if name:
+                            break
+                    except Exception:
+                        continue
+                if "FTS3528" in name and os.access(path, os.R_OK):
+                    return True
             except Exception:
                 continue
         return False
