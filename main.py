@@ -43,8 +43,15 @@ import decky
 #               Needs read access to the FTS3528 evdev node (see the
 #               udev rule in the repo README); without it the daemon
 #               logs the failure and the gesture simply stays inert;
-#  - footer:    info bar at the bottom of the switcher panel
-#               (current date/time + battery level).
+#  - footer:    fixed info bar at the bottom of the screen
+#               (current date/time + battery/volume/bluetooth widgets);
+#  - theme:     color theme for the switcher window only: "steam"
+#               follows the Steam/CSS-Loader palette (default), or a
+#               built-in preset (midnight/green/purple/amber/contrast);
+#  - theme_override: when true and a preset is selected, the preset
+#               replaces the sampled external palette entirely; when
+#               false, sampled Steam/CSS-Loader colors win over the
+#               preset base.
 # Changing layout/ttl/gesture restarts the daemon with the new env vars.
 
 
@@ -58,6 +65,8 @@ class _DaemonManager:
         self.zone_px = 50
         self.menu_gestures = True
         self.footer = True
+        self.theme = "steam"
+        self.theme_override = True
         self.lang = "en"
         self.last_error = ""
         self._last_start = 0.0
@@ -74,7 +83,7 @@ class _DaemonManager:
         return os.path.join(self._settings_dir(), "settings.json")
 
     def _load_settings(self):
-        s = {"enabled": True, "layout": "thumbs", "thumb_ttl": 300, "gesture": "bottom", "zone_px": 50, "menu_gestures": True, "footer": True, "lang": "en"}
+        s = {"enabled": True, "layout": "thumbs", "thumb_ttl": 300, "gesture": "bottom", "zone_px": 50, "menu_gestures": True, "footer": True, "theme": "steam", "theme_override": True, "lang": "en"}
         try:
             with open(self._settings_path()) as f:
                 data = json.load(f)
@@ -100,6 +109,8 @@ class _DaemonManager:
             self.zone_px = 50
         self.menu_gestures = bool(s["menu_gestures"])
         self.footer = bool(s["footer"])
+        self.theme = s["theme"] if s["theme"] in ("steam", "midnight", "green", "purple", "amber", "contrast") else "steam"
+        self.theme_override = bool(s["theme_override"])
         self.lang = "pt" if str(s.get("lang", "en")).lower().startswith("pt") else "en"
         return s
 
@@ -115,6 +126,8 @@ class _DaemonManager:
                         "zone_px": int(self.zone_px),
                         "menu_gestures": bool(self.menu_gestures),
                         "footer": bool(self.footer),
+                        "theme": self.theme,
+                        "theme_override": bool(self.theme_override),
                         "lang": self.lang,
                     },
                     f,
@@ -179,6 +192,8 @@ class _DaemonManager:
         env["ALTTAB_ZONE_PX"] = str(int(self.zone_px))
         env["ALTTAB_MENU_GESTURES"] = "1" if self.menu_gestures else "0"
         env["ALTTAB_FOOTER"] = "1" if self.footer else "0"
+        env["ALTTAB_THEME"] = self.theme
+        env["ALTTAB_THEME_OVERRIDE"] = "1" if self.theme_override else "0"
         env["ALTTAB_LANG"] = self.lang
         env.setdefault("HOME", "/home/deck")
         xauth = "/home/deck/.Xauthority"
@@ -199,7 +214,7 @@ class _DaemonManager:
             self._last_start = time.time()
             self._save_settings()
             decky.logger.info(
-                "Alt+Tab Switcher daemon started (pid %s, layout=%s ttl=%s gesture=%s zone=%s menus=%s footer=%s)",
+                "Alt+Tab Switcher daemon started (pid %s, layout=%s ttl=%s gesture=%s zone=%s menus=%s footer=%s theme=%s override=%s)",
                 self.proc.pid,
                 self.layout,
                 self.thumb_ttl,
@@ -207,6 +222,8 @@ class _DaemonManager:
                 self.zone_px,
                 self.menu_gestures,
                 self.footer,
+                self.theme,
+                self.theme_override,
             )
         except Exception as e:
             self.last_error = str(e)
@@ -252,6 +269,8 @@ class _DaemonManager:
             "zone_px": int(self.zone_px),
             "menu_gestures": bool(self.menu_gestures),
             "footer": bool(self.footer),
+            "theme": self.theme,
+            "theme_override": bool(self.theme_override),
             "lang": self.lang,
             "touch_ok": self._touch_ok(),
             "error": self.last_error,
@@ -286,7 +305,7 @@ class Plugin:
             _manager.stop()
         return _manager.status()
 
-    async def set_settings(self, layout: str, thumb_ttl: int, gesture: str = "bottom", zone_px: int = 50, menu_gestures: bool = True, lang: str = "en", footer: bool = True):
+    async def set_settings(self, layout: str, thumb_ttl: int, gesture: str = "bottom", zone_px: int = 50, menu_gestures: bool = True, lang: str = "en", footer: bool = True, theme: str = "steam", theme_override: bool = True):
         if layout in ("list", "thumbs"):
             _manager.layout = layout
         try:
@@ -301,6 +320,9 @@ class Plugin:
             pass
         _manager.menu_gestures = bool(menu_gestures)
         _manager.footer = bool(footer)
+        if theme in ("steam", "midnight", "green", "purple", "amber", "contrast"):
+            _manager.theme = theme
+        _manager.theme_override = bool(theme_override)
         _manager.lang = "pt" if str(lang).lower().startswith("pt") else "en"
         _manager._save_settings()
         if _manager.enabled:

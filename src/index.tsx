@@ -13,6 +13,8 @@ interface Status {
   zone_px: number;
   menu_gestures: boolean;
   footer: boolean;
+  theme: string;
+  theme_override: boolean;
   lang: string;
   touch_ok: boolean;
   error: string;
@@ -20,7 +22,7 @@ interface Status {
 
 const getStatus = callable<[], Status>("get_status");
 const setEnabled = callable<[enabled: boolean], Status>("set_enabled");
-const setSettings = callable<[layout: string, thumb_ttl: number, gesture: string, zone_px: number, menu_gestures: boolean, lang: string, footer: boolean], Status>("set_settings");
+const setSettings = callable<[layout: string, thumb_ttl: number, gesture: string, zone_px: number, menu_gestures: boolean, lang: string, footer: boolean, theme: string, theme_override: boolean], Status>("set_settings");
 
 // Locale: en-US (default) or pt-BR, from the Steam client's language
 // as seen by the SharedJSContext (navigator.language, e.g. "pt-BR").
@@ -46,6 +48,16 @@ const STR = {
     photoTimerDesc: "Seconds before re-taking an app's thumbnail (Thumbnails mode only). 0 = retake every time.",
     footerLabel: "Info bar (date, time, battery)",
     footerDesc: "Shows a fixed bar at the bottom of the screen with the current date/time and the battery level.",
+    themeLabel: "Color theme",
+    themeDesc: "Steam follows the Steam/CSS Loader theme. Built-in themes apply only to this switcher.",
+    optSteam: "Steam (follow theme)",
+    optMidnight: "Midnight",
+    optGreen: "Green",
+    optPurple: "Purple",
+    optAmber: "Amber",
+    optContrast: "High contrast",
+    themeOverrideLabel: "Overwrite Steam/CSS Loader styles",
+    themeOverrideDesc: "Always use the selected theme above, ignoring external theme colors.",
     loading: "Loading backend status…",
     disabled: "Disabled",
     running: (pid: number) => `Running (PID ${pid})`,
@@ -79,6 +91,16 @@ const STR = {
     photoTimerDesc: "Segundos até tirar uma nova foto do app (só no modo Miniaturas). 0 = tirar toda vez.",
     footerLabel: "Barra de informações (data, hora, bateria)",
     footerDesc: "Mostra uma barra fixa na parte inferior da tela com a data/hora atual e o nível de bateria.",
+    themeLabel: "Tema de cores",
+    themeDesc: "Steam segue o tema da Steam/CSS Loader. Temas próprios valem só pra este switcher.",
+    optSteam: "Steam (seguir tema)",
+    optMidnight: "Meia-noite",
+    optGreen: "Verde",
+    optPurple: "Roxo",
+    optAmber: "Âmbar",
+    optContrast: "Alto contraste",
+    themeOverrideLabel: "Sobrescrever estilos da Steam/CSS Loader",
+    themeOverrideDesc: "Ignora as cores do tema externo e usa sempre o tema selecionado acima.",
     loading: "Carregando status do backend…",
     disabled: "Desativado",
     running: (pid: number) => `Rodando (PID ${pid})`,
@@ -131,7 +153,7 @@ function Content() {
         // restarts the daemon with the right ALTTAB_LANG).
         if (!langSynced.current && s.lang !== loc) {
           langSynced.current = true;
-          s = await setSettings(s.layout, s.thumb_ttl, s.gesture, s.zone_px, s.menu_gestures, loc, s.footer ?? true);
+          s = await setSettings(s.layout, s.thumb_ttl, s.gesture, s.zone_px, s.menu_gestures, loc, s.footer ?? true, s.theme ?? "steam", s.theme_override ?? true);
         }
         if (alive) setStatus(s);
       } catch {}
@@ -150,9 +172,9 @@ function Content() {
     } catch {}
   };
 
-  const applySettings = async (layout: string, ttl: number, gesture: string, zone: number, menus: boolean, footer: boolean) => {
+  const applySettings = async (layout: string, ttl: number, gesture: string, zone: number, menus: boolean, footer: boolean, theme: string, themeOverride: boolean) => {
     try {
-      const s = await setSettings(layout, ttl, gesture, zone, menus, loc, footer);
+      const s = await setSettings(layout, ttl, gesture, zone, menus, loc, footer, theme, themeOverride);
       setStatus(s);
       return s;
     } catch {
@@ -175,6 +197,8 @@ function Content() {
           status?.zone_px ?? 50,
           status?.menu_gestures ?? true,
           status?.footer ?? true,
+          status?.theme ?? "steam",
+          status?.theme_override ?? true,
         );
         setTtlLocal(null);
       })();
@@ -193,6 +217,8 @@ function Content() {
           v,
           status?.menu_gestures ?? true,
           status?.footer ?? true,
+          status?.theme ?? "steam",
+          status?.theme_override ?? true,
         );
         setZoneLocal(null);
       })();
@@ -203,6 +229,8 @@ function Content() {
   const gesture = status?.gesture ?? "bottom";
   const menuGestures = status?.menu_gestures ?? true;
   const footerOn = status?.footer ?? true;
+  const themeValue = status?.theme ?? "steam";
+  const overrideOn = status?.theme_override ?? true;
   const ttlValue = ttlLocal ?? status?.thumb_ttl ?? 300;
   const zoneValue = zoneLocal ?? status?.zone_px ?? 50;
 
@@ -221,7 +249,7 @@ function Content() {
             ]}
             selectedOption={layout}
             disabled={!status?.enabled}
-            onChange={(o) => void applySettings(o.data as string, status?.thumb_ttl ?? 300, gesture, zoneValue, menuGestures, footerOn)}
+            onChange={(o) => void applySettings(o.data as string, status?.thumb_ttl ?? 300, gesture, zoneValue, menuGestures, footerOn, themeValue, overrideOn)}
           />
         </PanelSectionRow>
         <PanelSectionRow>
@@ -243,7 +271,33 @@ function Content() {
             description={t.footerDesc}
             checked={footerOn}
             disabled={!status?.enabled}
-            onChange={(v) => void applySettings(layout, ttlValue, gesture, zoneValue, menuGestures, v)}
+            onChange={(v) => void applySettings(layout, ttlValue, gesture, zoneValue, menuGestures, v, themeValue, overrideOn)}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <DropdownItem
+            label={t.themeLabel}
+            description={t.themeDesc}
+            rgOptions={[
+              { data: "steam", label: t.optSteam },
+              { data: "midnight", label: t.optMidnight },
+              { data: "green", label: t.optGreen },
+              { data: "purple", label: t.optPurple },
+              { data: "amber", label: t.optAmber },
+              { data: "contrast", label: t.optContrast },
+            ]}
+            selectedOption={themeValue}
+            disabled={!status?.enabled}
+            onChange={(o) => void applySettings(layout, ttlValue, gesture, zoneValue, menuGestures, footerOn, o.data as string, overrideOn)}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ToggleField
+            label={t.themeOverrideLabel}
+            description={t.themeOverrideDesc}
+            checked={overrideOn}
+            disabled={!status?.enabled || themeValue === "steam"}
+            onChange={(v) => void applySettings(layout, ttlValue, gesture, zoneValue, menuGestures, footerOn, themeValue, v)}
           />
         </PanelSectionRow>
         <PanelSectionRow>
@@ -273,7 +327,7 @@ function Content() {
             ]}
             selectedOption={gesture}
             disabled={!status?.enabled}
-            onChange={(o) => void applySettings(layout, status?.thumb_ttl ?? 300, o.data as string, zoneValue, menuGestures, footerOn)}
+            onChange={(o) => void applySettings(layout, status?.thumb_ttl ?? 300, o.data as string, zoneValue, menuGestures, footerOn, themeValue, overrideOn)}
           />
         </PanelSectionRow>
         <PanelSectionRow>
@@ -295,7 +349,7 @@ function Content() {
             description={t.menuSwipesDesc}
             checked={menuGestures}
             disabled={!status?.enabled}
-            onChange={(v) => void applySettings(layout, ttlValue, gesture, zoneValue, v, footerOn)}
+            onChange={(v) => void applySettings(layout, ttlValue, gesture, zoneValue, v, footerOn, themeValue, overrideOn)}
           />
         </PanelSectionRow>
       </PanelSection>

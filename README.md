@@ -34,6 +34,10 @@ from the same mechanisms the Steam client itself uses:
   variables it falls back to a built-in palette. Variables are
   sampled fresh each time the switcher opens (with a short timeout
   and last-good fallback), so theme changes apply on the next open.
+  Built-in switcher-only themes (Midnight/Green/Purple/Amber/High
+  contrast) can be selected in the plugin menu; with "overwrite"
+  on they replace the external colors entirely, with it off the
+  sampled external colors win over the preset base.
 - Key events are read from `/dev/input` event nodes in listen-only mode
   (no grabbing, no virtual devices). The same applies to the optional
   touch gesture: the daemon watches the FTS3528 multitouch node

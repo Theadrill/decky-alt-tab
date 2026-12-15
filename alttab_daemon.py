@@ -60,6 +60,12 @@ LANG = 'pt' if os.environ.get('ALTTAB_LANG', 'en').lower().startswith('pt') else
 # and full-height, 10px apart, with 28px screen-edge margins.
 FOOTER = os.environ.get('ALTTAB_FOOTER', '1') == '1'
 FOOTER_H = 64
+# Built-in color theme for the switcher window only: 'steam'
+# follows the Steam/CSS-Loader palette sampled over CDP (default);
+# a preset name selects a built-in palette. THEME_OVERRIDE decides
+# whether the preset wins over the sampled external palette.
+THEME_MODE = os.environ.get('ALTTAB_THEME', 'steam').lower()
+THEME_OVERRIDE = os.environ.get('ALTTAB_THEME_OVERRIDE', '1') == '1'
 STR = {
     'en': {'title': 'Switch window', 'hint_alt': '  (release Alt to switch)',
            'hint_sticky': '  (Enter confirms, Esc cancels)',
@@ -507,8 +513,15 @@ def _mix(c1, c2, t):
     a, b = rgb(c1), rgb(c2)
     return '#%02x%02x%02x' % tuple(round(a[i] * t + b[i] * (1 - t)) for i in range(3))
 
-def _build_palette(vars):
-    P = dict(DEFAULT_PALETTE)
+def _derive_tints(P):
+    """Derived selection tints from accent + surfaces (shared by
+    the sampled palette builder and the built-in presets)."""
+    P['sel_row'] = _mix(P['accent'], P['panel'], 0.38)
+    P['card_sel'] = _mix(P['accent'], P['card'], 0.25)
+    return P
+
+def _build_palette(vars, base=None):
+    P = dict(base) if base else dict(DEFAULT_PALETTE)
     def take(key, *names):
         for n in names:
             c = _norm_color(vars.get(n))
@@ -556,11 +569,31 @@ def _build_palette(vars):
     # Derived tints from accent + surfaces.
     if derived:
         try:
-            P['sel_row'] = _mix(P['accent'], P['panel'], 0.38)
-            P['card_sel'] = _mix(P['accent'], P['card'], 0.25)
+            _derive_tints(P)
         except Exception:
             pass
     return P
+
+def _preset(bg, panel, panel_edge, card, card_edge, accent,
+            text_title, text_name, text_sel, text_muted):
+    P = {'bg': bg, 'panel': panel, 'panel_edge': panel_edge, 'card': card,
+         'card_edge': card_edge, 'accent': accent, 'text_title': text_title,
+         'text_name': text_name, 'text_sel': text_sel, 'text_muted': text_muted}
+    return _derive_tints(P)
+
+# Built-in themes for the switcher window only (the Steam UI itself
+# is never recolored). 'midnight' is the built-in default palette.
+PRESETS = {
+    'midnight': dict(DEFAULT_PALETTE),
+    'green': _preset('#0a1410', '#14231b', '#2e4a3a', '#101d16', '#274434',
+                     '#3ddc84', '#eafff3', '#cfe8d8', '#ffffff', '#8fae9c'),
+    'purple': _preset('#140f1e', '#221831', '#453058', '#1a1226', '#38264a',
+                      '#a259ff', '#f5efff', '#ddd0f2', '#ffffff', '#a695c4'),
+    'amber': _preset('#171006', '#261a0c', '#54401f', '#1f150a', '#423118',
+                     '#ffb000', '#fff6e0', '#f2dfba', '#ffffff', '#bfae8e'),
+    'contrast': _preset('#000000', '#0a0a0a', '#f5f5f5', '#050505', '#8a8a8a',
+                        '#00e5ff', '#ffffff', '#f0f0f0', '#ffffff', '#c8c8c8'),
+}
 
 _PALETTE_EXPR = (
     "JSON.stringify((()=>{const cs=getComputedStyle(document.documentElement);"
@@ -587,12 +620,17 @@ def fetch_theme_palette():
     # open). The CDP round-trip is loopback-cheap; a short timeout
     # plus last-good fallback guards against a wedged endpoint
     # delaying the switcher.
+    base = PRESETS.get(THEME_MODE) if THEME_MODE in PRESETS else None
+    if base is not None and THEME_OVERRIDE:
+        # Built-in theme with overwrite on: external styles are
+        # ignored entirely for this switcher.
+        return dict(base)
     try:
         raw = _cdp_evaluate(_PALETTE_EXPR, 'Big Picture', timeout=1.5)
         vars = json.loads(raw) if isinstance(raw, str) else raw
         if not isinstance(vars, dict) or not vars:
             raise RuntimeError('empty palette vars')
-        pal = _build_palette(vars)
+        pal = _build_palette(vars, base=base)
         sig = tuple(sorted(pal.items()))
         if sig != _PALETTE_CACHE['sig']:
             log('theme palette accent=%s panel=%s bg=%s text=%s' %
@@ -603,7 +641,7 @@ def fetch_theme_palette():
     except Exception as e:
         log('theme palette fetch failed, using %s:' %
             ('last good palette' if _PALETTE_CACHE['pal'] else 'defaults'), e)
-        return _PALETTE_CACHE['pal'] or DEFAULT_PALETTE
+        return _PALETTE_CACHE['pal'] or (dict(base) if base else DEFAULT_PALETTE)
 
 def touch_worker(path, seen=None):
     try:
