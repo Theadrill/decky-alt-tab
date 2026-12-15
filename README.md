@@ -117,8 +117,12 @@ changes.
   the icon reflects mute/level. Bluetooth lists paired devices
   with connected ones marked; tapping a device connects it (or
   disconnects it when already connected) via `bluetoothctl`.
-  Wi-Fi is still a dimmed placeholder; next step is wiring its
-  real state in, one widget at a time.
+  The switcher panel and the Bluetooth list are capped in height
+  (close to their typical sizes) and scroll with the mouse wheel
+  or a touch drag when they overflow; the mouse cursor appears
+  while the mouse moves and hides again on touch. Wi-Fi is
+  still a dimmed placeholder; next step is wiring its real
+  state in, one widget at a time.
 - The touch edge gesture (bottom/top edge swipe, corner swipe/tap,
   selectable in the menu) is implemented; see "How it works" for
   the one-time udev rule it needs.

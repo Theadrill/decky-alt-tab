@@ -825,9 +825,9 @@ cv = tk.Canvas(root, width=1280, height=800, bg='#101216', highlightthickness=0)
 cv.pack(fill='both', expand=True)
 # Touch-first UI: gamescope's touchpad emulation turns touches
 # into pointer events and draws the mouse cursor while touching.
-# Hide the cursor shape over our fullscreen window so touches do
-# not show a pointer (mouse users lose the visible cursor over
-# the switcher, but clicks still land where they aim).
+# Hide the cursor shape over our fullscreen window by default so
+# touches do not show a pointer; a free mouse move (no button
+# held) shows it again — see on_canvas_cursor_motion.
 for _w in (root, cv):
     try:
         _w.config(cursor='none')
@@ -1190,12 +1190,15 @@ def focusable_apps():
 # ---------------- session state ----------------
 class Session:
     def __init__(self, sticky, via_touch=False):
-        global volume_open, _vol_drag, _vol_pending, bt_open, _footer_pressed
+        global volume_open, _vol_drag, _vol_pending, bt_open, _footer_pressed, _bt_scroll, _press_info
         volume_open = False
         _vol_drag = False
         _vol_pending = False
         bt_open = False
         _footer_pressed = None
+        _bt_scroll = 0
+        _press_info = None
+        _set_cursor_shown(False)
         suppress_volume_overlay()
         self.sticky = sticky
         self.via_touch = via_touch
@@ -1237,6 +1240,8 @@ class Session:
         else:
             self.sel = 0
         self.palette = fetch_theme_palette()
+        self.scroll = 0
+        _ensure_sel_visible(self)
         # Paint BEFORE flipping the baselayer: gamescope may present
         # the surface's previous frame first if the property change
         # lands before our redraw (stale-palette flash on open).
@@ -1270,6 +1275,7 @@ _footer_stamp = None
 volume_open = False
 volume_pct = None
 volume_muted = False
+_vol_read_ts = 0.0  # last successful read_volume() (draw-path cache)
 _vol_drag = False
 _vol_last_send = 0.0
 _vol_last_pct = None
@@ -1294,6 +1300,11 @@ _slider_mute = None
 _slider_minus = None
 _slider_plus = None
 _slider_track = None  # (track_x0, track_x1, center_y)
+_slider_fill = None  # item ids for the fast drag path (no redraw)
+_slider_thumb = None
+_slider_label = None
+_slider_geom = None  # (tx0, tx1, cy, th, r)
+_slider_label_colors = (None, None)  # (normal, muted)
 
 NAME_FONT = tkfont.Font(family='Sans', size=22)
 NAME_FONT16 = tkfont.Font(family='Sans', size=16)
@@ -1302,6 +1313,198 @@ FOOTER_FONT = tkfont.Font(family='Sans', size=21)
 PANEL_FONT = tkfont.Font(family='Sans', size=20)
 ROW_RECTS = []
 FOOTER_RECTS = []  # (x0, y0, x1, y1, widget name) touch targets in the bottom bar
+
+# --- scrolling (panels are capped in height, close to their
+# typical sizes, and scroll by mouse wheel / touch drag) ---
+SWITCHER_MAX_H = 600  # main panel height cap (list and thumbs)
+LIST_ROW_H = 52
+CARD_ROW_H = 184  # CARD_H (172) + GAP (12)
+BT_ROW_H = 56
+_bt_scroll = 0  # px offset into the bluetooth device list
+_bt_content_h = 0  # full device-list height, set by draw
+_bt_view_h = 0  # visible viewport height, set by draw
+_sw_panel = None  # (x0, y0, x1, y1) main switcher panel, set by draw
+_pointer_down = False
+_cursor_shown = False
+_press_info = None  # touch/mouse press that may turn into a scroll drag
+# Fast-scroll state: row items carry tags ('swcontent'/'btcontent'
+# plus per-row tags); scrolling moves the tagged group with one
+# cv.move call instead of redrawing (a full draw costs ~200ms
+# of canvas-item recreation — unusable at drag rates).
+_sw_thumb = None  # draw_scrollbar info for the main panel
+_sw_view = (0, 0)  # (content_top, content_bottom) of the main panel
+_sw_vis = set()  # main-panel rows currently shown (fully visible)
+_bt_thumb = None  # draw_scrollbar info for the bluetooth panel
+_bt_view = (0, 0)  # (content_top, content_bottom) of the BT list
+_bt_vis = set()  # BT device rows currently shown (fully visible)
+_bt_devs = []  # device list from the last BT panel draw
+
+def _clamp_scroll(offset, content_h, view_h):
+    return max(0, min(int(offset), max(0, content_h - view_h)))
+
+def _snap_scroll(offset, step, content_h, view_h):
+    if step <= 0:
+        return _clamp_scroll(offset, content_h, view_h)
+    return _clamp_scroll(round(offset / step) * step, content_h, view_h)
+
+def draw_scrollbar(x0, y0, x1, y1, offset, content_h, view_h, P):
+    """Thin scrollbar inside a panel's right padding: card-filled
+    track with an accent-tinted thumb, shown only on overflow.
+    Returns (thumb_id, thumb_x, track_y0, track_y1, thumb_h) so
+    fast scrolling can moveto the thumb without a redraw, or
+    None when there is no overflow."""
+    if content_h <= view_h or view_h <= 0:
+        return None
+    h = y1 - y0
+    cv.create_rectangle(x0, y0, x1, y1, fill=P['card'], outline=P['card_edge'], width=1)
+    th = max(28, int(h * view_h / content_h))
+    maxoff = content_h - view_h
+    ty = y0 + int((h - th) * offset / maxoff) if maxoff else y0
+    tid = cv.create_rectangle(x0 + 2, ty, x1 - 2, ty + th,
+                              fill=_mix(P['accent'], P['panel'], 0.55), outline='')
+    return (tid, x0 + 2, y0, y1, th)
+
+def _move_thumb(info, offset, content_h, view_h):
+    if not info:
+        return
+    tid, tx0, ty0, ty1, th = info
+    maxoff = content_h - view_h
+    ty = ty0 + int((ty1 - ty0 - th) * offset / maxoff) if maxoff else ty0
+    cv.moveto(tid, tx0, ty)
+
+def _set_cursor_shown(shown):
+    """Show the pointer shape only while the mouse is in use:
+    a free mouse move shows it, any press (touch included)
+    hides it again so touches never draw a cursor."""
+    global _cursor_shown
+    if shown == _cursor_shown:
+        return
+    _cursor_shown = shown
+    try:
+        # A named cursor: '' would inherit the root's 'none'.
+        cv.config(cursor='left_ptr' if shown else 'none')
+    except Exception:
+        try:
+            cv.config(cursor='' if shown else 'none')
+        except Exception:
+            pass
+    log('cursor ->', 'shown' if shown else 'hidden')
+
+def _switcher_geom(sess):
+    """Shared main-panel geometry for draw/scroll/selection."""
+    n = len(sess.apps)
+    if LAYOUT != 'thumbs':
+        natural = 104 + n * LIST_ROW_H + 30
+        panel_h = min(natural, SWITCHER_MAX_H)
+        return {'kind': 'list', 'panel_h': panel_h,
+                'view_h': max(1, panel_h - 134),
+                'content_h': n * LIST_ROW_H, 'step': LIST_ROW_H,
+                'cols': 1, 'item_h': LIST_ROW_H}
+    cols = max(1, min(n, 5))
+    rows = (n + cols - 1) // cols if n else 0
+    natural = 64 + rows * CARD_ROW_H - 12 + 18
+    panel_h = min(natural, SWITCHER_MAX_H)
+    return {'kind': 'thumbs', 'panel_h': panel_h,
+            'view_h': max(1, panel_h - 82),
+            'content_h': rows * CARD_ROW_H - 12 if rows else 0,
+            'step': CARD_ROW_H, 'cols': cols, 'item_h': CARD_ROW_H - 12}
+
+def _ensure_sel_visible(sess):
+    """Scroll just enough to keep the keyboard selection on
+    screen (selection changes and session start only; manual
+    wheel/drag scrolling is free to move away from it)."""
+    g = _switcher_geom(sess)
+    if g['content_h'] <= g['view_h']:
+        sess.scroll = 0
+        return
+    if g['kind'] == 'list':
+        top = sess.sel * LIST_ROW_H
+    else:
+        top = (sess.sel // g['cols']) * CARD_ROW_H
+    bottom = top + g['item_h']
+    if top < sess.scroll:
+        sess.scroll = top
+    elif bottom > sess.scroll + g['view_h']:
+        sess.scroll = bottom - g['view_h']
+    sess.scroll = _clamp_scroll(sess.scroll, g['content_h'], g['view_h'])
+
+def _sw_row_span(sess, g, i):
+    """(top, bottom) of main-panel row i at the current offset."""
+    ct = _sw_view[0]
+    if g['kind'] == 'list':
+        top = ct + i * LIST_ROW_H - sess.scroll
+        return top, top + LIST_ROW_H
+    top = ct + (i // g['cols']) * CARD_ROW_H - sess.scroll
+    return top, top + CARD_ROW_H - 12
+
+def _refresh_sw_vis(g):
+    """After a fast scroll move: show/hide only the rows whose
+    fully-visible status changed, and rebuild ROW_RECTS."""
+    global _sw_vis
+    ct, cb = _sw_view
+    vis = set()
+    ROW_RECTS.clear()
+    for i in range(len(session.apps)):
+        top, bottom = _sw_row_span(session, g, i)
+        if top < ct or bottom > cb:
+            continue
+        vis.add(i)
+        if g['kind'] == 'list':
+            ROW_RECTS.append((260, top, 1020, bottom, i))
+        else:
+            cx = _sw_panel[0] + 16 + (i % g['cols']) * (204 + 12)
+            ROW_RECTS.append((cx, top, cx + 204, bottom, i))
+    for i in vis ^ _sw_vis:
+        cv.itemconfigure('swrow%d' % i,
+                         state='normal' if i in vis else 'hidden')
+    _sw_vis = vis
+
+def scroll_main_to(new_offset):
+    """Fast-path main-panel scroll: move the tagged row group
+    instead of redrawing. Returns True when the offset changed
+    (canvas already updated); False when clamped to current."""
+    g = _switcher_geom(session)
+    clamped = _clamp_scroll(new_offset, g['content_h'], g['view_h'])
+    delta = clamped - session.scroll
+    if not delta:
+        return False
+    session.scroll = clamped
+    cv.move('swcontent', 0, -delta)
+    _move_thumb(_sw_thumb, clamped, g['content_h'], g['view_h'])
+    _refresh_sw_vis(g)
+    return True
+
+def _refresh_bt_vis():
+    """BT counterpart of _refresh_sw_vis (also rebuilds _bt_rows)."""
+    global _bt_vis, _bt_rows
+    ct, cb = _bt_view
+    vis = set()
+    rows = []
+    for i, (name, addr, connected) in enumerate(_bt_devs):
+        top = ct + i * BT_ROW_H - _bt_scroll
+        bottom = top + BT_ROW_H
+        if top < ct or bottom > cb:
+            continue
+        vis.add(i)
+        rows.append((_bt_panel[0], top, _bt_panel[2], bottom, addr, connected))
+    for i in vis ^ _bt_vis:
+        cv.itemconfigure('btrow%d' % i,
+                         state='normal' if i in vis else 'hidden')
+    _bt_vis = vis
+    _bt_rows = rows
+
+def scroll_bt_to(new_offset):
+    """Fast-path bluetooth-list scroll (see scroll_main_to)."""
+    global _bt_scroll
+    clamped = _clamp_scroll(new_offset, _bt_content_h, _bt_view_h)
+    delta = clamped - _bt_scroll
+    if not delta:
+        return False
+    _bt_scroll = clamped
+    cv.move('btcontent', 0, -delta)
+    _move_thumb(_bt_thumb, clamped, _bt_content_h, _bt_view_h)
+    _refresh_bt_vis()
+    return True
 
 def fit_text(text, max_w, font=None):
     font = font or NAME_FONT
@@ -1505,14 +1708,26 @@ def _send_volume(pct, muted):
         log('volume set failed:', e)
         return False
 
-def refresh_volume():
-    global volume_pct, volume_muted, _vol_remembered
+def refresh_volume(force=False):
+    """Sync volume_pct/volume_muted from the audio server.
+
+    Draw paths call this on every redraw (every motion event
+    while dragging/scrolling), and read_volume is a ~20ms
+    wpctl subprocess — so non-force calls reuse a read from
+    the last 0.3s. Callers that compute from the value (step
+    buttons, arrow keys, mute toggle, opening the slider)
+    pass force=True for a fresh read."""
+    global volume_pct, volume_muted, _vol_remembered, _vol_read_ts
     if _vol_pending or _vol_drag:
         # Local slider value is ahead of the audio server; a
         # refresh here would clobber the in-progress adjustment.
         return volume_pct
+    now = time.time()
+    if not force and volume_pct is not None and now - _vol_read_ts < 0.3:
+        return volume_pct
     pct, muted = read_volume()
     if pct is not None:
+        _vol_read_ts = now
         volume_pct, volume_muted = pct, muted
         if pct > 0 and not muted:
             _vol_remembered = pct
@@ -1527,9 +1742,10 @@ def apply_volume(pct, send=True):
     the OSD fades (mru_thread re-fronts us if focus is stolen).
     send=False exists for local-only updates; refresh_volume
     must not clobber a local value that is ahead of the server."""
-    global volume_pct, volume_muted, _vol_last_send, _vol_last_pct, _vol_pending, _vol_remembered
+    global volume_pct, volume_muted, _vol_last_send, _vol_last_pct, _vol_pending, _vol_remembered, _vol_read_ts
     pct = max(0, min(100, int(round(pct))))
     volume_pct = pct
+    _vol_read_ts = time.time()  # local value is authoritative short-term
     if pct > 0:
         volume_muted = False
         _vol_remembered = pct
@@ -1546,8 +1762,8 @@ def apply_volume(pct, send=True):
 def toggle_volume_mute():
     """Mute remembers the level: muting drops to 0, unmuting
     restores the last non-zero level."""
-    global volume_muted, volume_pct, _vol_remembered, _vol_last_pct, _vol_pending
-    refresh_volume()
+    global volume_muted, volume_pct, _vol_remembered, _vol_last_pct, _vol_pending, _vol_read_ts
+    refresh_volume(force=True)
     if not volume_muted:
         if volume_pct:
             _vol_remembered = volume_pct
@@ -1559,6 +1775,7 @@ def toggle_volume_mute():
     volume_pct = target
     _vol_last_pct = target
     _vol_pending = False
+    _vol_read_ts = time.time()  # local value is authoritative short-term
     _send_volume(target, volume_muted)
     log('volume mute toggle ->', volume_muted, 'level', target, '% (remembered', _vol_remembered, ')')
 
@@ -1706,10 +1923,11 @@ def draw_placeholder_wifi(cx, fy, color):
     cv.create_oval(cx - 3.5, doty - 3.5, cx + 3.5, doty + 3.5, fill=color, outline='')
 
 def draw_placeholder_bluetooth(cx, fy, color):
-    """Bluetooth bind-rune icon. Placeholder: no radio state yet."""
+    """Bluetooth bind-rune icon. Placeholder: no radio state yet.
+    Returns the line item id (for tagging by callers)."""
     pts = [cx - 7.0, fy - 7.0, cx + 7.0, fy + 7.0, cx, fy + 14.0,
            cx, fy - 14.0, cx + 7.0, fy - 7.0, cx - 7.0, fy + 7.0]
-    cv.create_line(pts, fill=color, width=3, capstyle='projecting')
+    return cv.create_line(pts, fill=color, width=3, capstyle='projecting')
 
 def draw_placeholder_volume(cx, fy, color, muted=False, pct=None):
     """Speaker icon reflecting the real volume state: X when
@@ -1735,7 +1953,7 @@ def draw_volume_slider(P):
     button (speaker icon), then - / + step buttons flanking the
     draggable track, percent at the right. All targets are
     touch-sized (56px)."""
-    global _slider_panel, _slider_mute, _slider_minus, _slider_plus, _slider_track
+    global _slider_panel, _slider_mute, _slider_minus, _slider_plus, _slider_track, _slider_fill, _slider_thumb, _slider_label, _slider_geom, _slider_label_colors
     refresh_volume()
     W, H = 680, 72
     x0 = (1280 - W) // 2
@@ -1763,72 +1981,117 @@ def draw_volume_slider(P):
     cv.create_rectangle(tx0, cy - th // 2, tx1, cy + th // 2, fill=P['card'], outline=P['card_edge'], width=2)
     pct = volume_pct or 0
     fx = tx0 + round((tx1 - tx0) * pct / 100)
-    if fx > tx0:
-        cv.create_rectangle(tx0, cy - th // 2, fx, cy + th // 2, fill=P['accent'], outline='')
     r = 17
-    cv.create_oval(fx - r, cy - r, fx + r, cy + r, fill=P['text_title'], outline=P['accent'], width=3)
+    _slider_geom = (tx0, tx1, cy, th, r)
+    _slider_label_colors = (P['text_title'], P['text_muted'])
+    _slider_fill = cv.create_rectangle(tx0, cy - th // 2, fx, cy + th // 2, fill=P['accent'], outline='')
+    _slider_thumb = cv.create_oval(fx - r, cy - r, fx + r, cy + r, fill=P['text_title'], outline=P['accent'], width=3)
     label = '--%' if volume_pct is None else '%d%%' % volume_pct
-    cv.create_text(x1 - 24, cy, text=label, fill=P['text_muted'] if volume_muted else P['text_title'],
-                   font=('Sans', 21, 'bold'), anchor='e')
+    _slider_label = cv.create_text(x1 - 24, cy, text=label, fill=P['text_muted'] if volume_muted else P['text_title'],
+                                   font=('Sans', 21, 'bold'), anchor='e')
+
+def _update_slider_fast():
+    """Drag-time volume update without a redraw: reposition the
+    fill/thumb and relabel the percent (a full draw costs
+    ~200ms — far too slow per motion event)."""
+    if _slider_fill is None or _slider_thumb is None or _slider_geom is None:
+        return False
+    tx0, tx1, cy, th, r = _slider_geom
+    pct = volume_pct or 0
+    fx = tx0 + round((tx1 - tx0) * pct / 100)
+    cv.coords(_slider_fill, tx0, cy - th // 2, fx, cy + th // 2)
+    cv.moveto(_slider_thumb, fx - r, cy - r)
+    if _slider_label is not None:
+        normal, muted = _slider_label_colors
+        cv.itemconfigure(_slider_label,
+                         text='--%' if volume_pct is None else '%d%%' % volume_pct,
+                         fill=muted if volume_muted else normal)
+    return True
 
 def draw_bluetooth_panel(P):
     """Paired-devices list above the bottom bar. Connected
     devices are marked with a check; tapping a row toggles
     connect/disconnect for that device (see
-    toggle_bluetooth_device)."""
-    global _bt_panel, _bt_rows
+    toggle_bluetooth_device). The panel height is capped at
+    MAX_ROWS rows (its previous height); longer lists scroll
+    by mouse wheel / touch drag instead of truncating."""
+    global _bt_panel, _bt_rows, _bt_scroll, _bt_content_h, _bt_view_h, _bt_thumb, _bt_view, _bt_vis, _bt_devs
     _bt_rows = []
-    devs, powered = _bt_state(force=True)
+    _bt_vis = set()
+    # Cached state (5s TTL): opening the panel and toggle
+    # completion force a refresh; forcing here would run three
+    # ~20ms bluetoothctl subprocesses on EVERY redraw, which
+    # makes scroll drags stutter.
+    devs, powered = _bt_state()
     W = 620
     HEADER_H = 48
-    ROW_H = 56
+    ROW_H = BT_ROW_H
     MAX_ROWS = 8
-    shown = devs[:MAX_ROWS]
-    overflow = len(devs) - len(shown)
-    rows = shown if shown else [None]
-    panel_h = HEADER_H + len(rows) * ROW_H + (28 if overflow else 12)
+    content_h = len(devs) * ROW_H
+    view_h = max(ROW_H, min(len(devs), MAX_ROWS) * ROW_H) if devs else ROW_H
+    _bt_content_h, _bt_view_h = content_h, view_h
+    _bt_scroll = _clamp_scroll(_bt_scroll, content_h, view_h)
+    panel_h = HEADER_H + view_h + 12
     x0 = (1280 - W) // 2
     x1 = x0 + W
     y1 = 800 - FOOTER_H - 16
     y0 = y1 - panel_h
     _bt_panel = (x0, y0, x1, y1)
+    content_top = y0 + HEADER_H
+    content_bottom = content_top + view_h
     cv.create_rectangle(x0, y0, x1, y1, fill=P['panel'], outline=P['panel_edge'], width=3)
+    if not devs:
+        cv.create_text(640, content_top + ROW_H // 2, text=STR['bt_none'],
+                       fill=P['text_muted'], font=FOOTER_FONT, anchor='center')
+    for i, dev in enumerate(devs):
+        name, addr, connected = dev
+        ry0 = content_top + i * ROW_H - _bt_scroll
+        # All rows are created (tagged) even when offscreen —
+        # fast scrolling moves/shows them without a redraw;
+        # non-fully-visible rows are hidden below.
+        cy = ry0 + ROW_H // 2
+        if ry0 >= content_top and ry0 + ROW_H <= content_bottom:
+            _bt_rows.append((x0, ry0, x1, ry0 + ROW_H, addr, connected))
+            _bt_vis.add(i)
+        rtag = ('btcontent', 'btrow%d' % i)
+        pending = _bt_pending.get(addr)
+        icon_id = draw_placeholder_bluetooth(x0 + 36, cy,
+                                             P['accent'] if (connected and not pending) else P['text_muted'])
+        cv.addtag_withtag('btcontent', icon_id)
+        cv.addtag_withtag('btrow%d' % i, icon_id)
+        fg = P['text_title'] if connected else P['text_name']
+        label = fit_text(name, W - 72 - 150, PANEL_FONT)
+        cv.create_text(x0 + 72, cy, text=label, fill=fg, font=PANEL_FONT, anchor='w', tag=rtag)
+        if pending:
+            cv.create_text(x1 - 20, cy,
+                           text=STR['bt_connecting' if pending == 'connect' else 'bt_disconnecting'],
+                           fill=P['text_muted'], font=FOOTER_FONT, anchor='e', tag=rtag)
+        elif connected:
+            off = 12 if content_h > view_h else 0  # keep clear of the scrollbar
+            cv.create_line([(x1 - 158 - off, cy), (x1 - 150 - off, cy + 7), (x1 - 136 - off, cy - 10)],
+                           fill=P['accent'], width=4, capstyle='projecting', joinstyle='round', tag=rtag)
+            cv.create_text(x1 - 128 - off, cy, text=STR['bt_connected'], fill=P['accent'],
+                           font=('Sans', 18, 'bold'), anchor='w', tag=rtag)
+        else:
+            cv.create_text(x1 - 20, cy, text=STR['bt_paired'], fill=P['text_muted'],
+                           font=FOOTER_FONT, anchor='e', tag=rtag)
+    for i in range(len(devs)):
+        if i not in _bt_vis:
+            cv.itemconfigure('btrow%d' % i, state='hidden')
+    _bt_view = (content_top, content_bottom)
+    _bt_devs = list(devs)
+    if content_h > view_h:
+        _bt_thumb = draw_scrollbar(x1 - 14, content_top + 4, x1 - 5, content_bottom - 4,
+                                   _bt_scroll, content_h, view_h, P)
+    else:
+        _bt_thumb = None
+    cv.create_rectangle(x0, y0, x1, y1, outline=P['panel_edge'], width=3)
     draw_placeholder_bluetooth(x0 + 36, y0 + HEADER_H // 2, P['accent'] if powered else P['text_muted'])
     cv.create_text(x0 + 64, y0 + HEADER_H // 2, text='Bluetooth', fill=P['text_title'],
                    font=('Sans', 20, 'bold'), anchor='w')
     cv.create_text(x1 - 20, y0 + HEADER_H // 2, text=STR['bt_on'] if powered else STR['bt_off'],
                    fill=P['text_name'] if powered else P['text_muted'], font=FOOTER_FONT, anchor='e')
     cv.create_line(x0 + 16, y0 + HEADER_H, x1 - 16, y0 + HEADER_H, fill=P['card_edge'], width=2)
-    for i, dev in enumerate(rows):
-        cy = y0 + HEADER_H + i * ROW_H + ROW_H // 2
-        if dev is None:
-            cv.create_text(640, cy, text=STR['bt_none'], fill=P['text_muted'], font=FOOTER_FONT, anchor='center')
-            continue
-        name, addr, connected = dev
-        _bt_rows.append((x0, y0 + HEADER_H + i * ROW_H, x1,
-                         y0 + HEADER_H + (i + 1) * ROW_H, addr, connected))
-        pending = _bt_pending.get(addr)
-        draw_placeholder_bluetooth(x0 + 36, cy,
-                                   P['accent'] if (connected and not pending) else P['text_muted'])
-        fg = P['text_title'] if connected else P['text_name']
-        label = fit_text(name, W - 72 - 150, PANEL_FONT)
-        cv.create_text(x0 + 72, cy, text=label, fill=fg, font=PANEL_FONT, anchor='w')
-        if pending:
-            cv.create_text(x1 - 20, cy,
-                           text=STR['bt_connecting' if pending == 'connect' else 'bt_disconnecting'],
-                           fill=P['text_muted'], font=FOOTER_FONT, anchor='e')
-        elif connected:
-            cv.create_line([(x1 - 158, cy), (x1 - 150, cy + 7), (x1 - 136, cy - 10)],
-                           fill=P['accent'], width=4, capstyle='projecting', joinstyle='round')
-            cv.create_text(x1 - 128, cy, text=STR['bt_connected'], fill=P['accent'],
-                           font=('Sans', 18, 'bold'), anchor='w')
-        else:
-            cv.create_text(x1 - 20, cy, text=STR['bt_paired'], fill=P['text_muted'],
-                           font=FOOTER_FONT, anchor='e')
-    if overflow:
-        oy = y0 + HEADER_H + len(rows) * ROW_H + 14
-        cv.create_text(640, oy, text=STR['bt_more'] % overflow, fill=P['text_muted'],
-                       font=('Sans', 16), anchor='center')
 
 def draw_footer(P):
     """Info bar fixed to the bottom of the screen (full width,
@@ -1944,6 +2207,7 @@ def draw_title_text(sess, max_w):
     return fit_text(STR['title'], max_w, TITLE_FONT)
 
 def draw(sess):
+    global _sw_panel, _sw_thumb, _sw_view, _sw_vis
     P = sess.palette
     ROW_RECTS.clear()
     cv.delete('all')
@@ -1960,30 +2224,52 @@ def draw(sess):
         return
     if LAYOUT != 'thumbs':
         # List layout: icon + name rows (no thumbnail captures).
+        # Panel height is capped; rows scroll within it.
         n = len(sess.apps)
-        row_h = 52
-        panel_h = 104 + n * row_h + 30
+        row_h = LIST_ROW_H
+        g = _switcher_geom(sess)
+        panel_h, view_h, content_h = g['panel_h'], g['view_h'], g['content_h']
+        sess.scroll = _clamp_scroll(getattr(sess, 'scroll', 0), content_h, view_h)
         y0 = (800 - panel_h) // 2
+        _sw_panel = (240, y0, 1040, y0 + panel_h)
+        content_top = y0 + 104
+        content_bottom = content_top + view_h
         cv.create_rectangle(240, y0, 1040, y0 + panel_h, fill=P['panel'], outline=P['panel_edge'], width=3)
-        cv.create_text(640, y0 + 45, text=draw_title_text(sess, 768), fill=P['text_title'], font=TITLE_FONT)
         for i, appid in enumerate(sess.apps):
-            y = y0 + 104 + i * row_h
+            y = content_top + i * row_h + row_h // 2 - sess.scroll
+            # All rows are created (tagged) even when offscreen —
+            # fast scrolling moves/shows them without a redraw;
+            # non-fully-visible rows are hidden after the loop.
             name = sess.names.get(appid, 'App ' + appid)
             fg = P['text_sel'] if i == sess.sel else P['text_name']
+            rtag = ('swcontent', 'swrow%d' % i)
             if i == sess.sel:
-                cv.create_rectangle(260, y - 26, 1020, y + 26, fill=P['sel_row'], outline='')
+                cv.create_rectangle(260, y - 26, 1020, y + 26, fill=P['sel_row'], outline='', tag=rtag)
             img = sess.images.get(appid)
             if img is not None:
-                cv.create_text(268, y, text=('▸' if i == sess.sel else ''), fill=fg, font=('Sans', 22), anchor='w')
-                cv.create_image(318, y, image=img, anchor='center')
+                cv.create_text(268, y, text=('▸' if i == sess.sel else ''), fill=fg, font=('Sans', 22), anchor='w', tag=rtag)
+                cv.create_image(318, y, image=img, anchor='center', tag=rtag)
                 tx = 352
                 label = fit_text(name, 1020 - tx - 12)
             else:
                 tx = 300
                 marker = '▸ ' if i == sess.sel else '  '
                 label = fit_text(marker + name, 1020 - tx - 12)
-            ROW_RECTS.append((260, y - 26, 1020, y + 26, i))
-            cv.create_text(tx, y, text=label, fill=fg, font=('Sans', 22), anchor='w')
+            if y - 26 >= content_top and y + 26 <= content_bottom:
+                ROW_RECTS.append((260, y - 26, 1020, y + 26, i))
+            cv.create_text(tx, y, text=label, fill=fg, font=('Sans', 22), anchor='w', tag=rtag)
+        _sw_view = (content_top, content_bottom)
+        _sw_vis = {idx for (_x0, _y0, _x1, _y1, idx) in ROW_RECTS}
+        for i in range(len(sess.apps)):
+            if i not in _sw_vis:
+                cv.itemconfigure('swrow%d' % i, state='hidden')
+        if content_h > view_h:
+            _sw_thumb = draw_scrollbar(1022, content_top + 4, 1034, content_bottom - 4,
+                                       sess.scroll, content_h, view_h, P)
+        else:
+            _sw_thumb = None
+        cv.create_rectangle(240, y0, 1040, y0 + panel_h, outline=P['panel_edge'], width=3)
+        cv.create_text(640, y0 + 45, text=draw_title_text(sess, 768), fill=P['text_title'], font=TITLE_FONT)
         if FOOTER:
             draw_footer(P)
         if volume_open:
@@ -1994,34 +2280,43 @@ def draw(sess):
         return
     n = len(sess.apps)
     CARD_W, CARD_H, THUMB_H, GAP = 204, 172, 116, 12
-    cols = max(1, min(n, 5))
-    rows = (n + cols - 1) // cols
+    g = _switcher_geom(sess)
+    cols = g['cols']
     panel_w = cols * CARD_W + (cols - 1) * GAP + 32
-    panel_h = 64 + rows * (CARD_H + GAP) - GAP + 18
+    panel_h, view_h, content_h = g['panel_h'], g['view_h'], g['content_h']
+    sess.scroll = _clamp_scroll(getattr(sess, 'scroll', 0), content_h, view_h)
     px = (1280 - panel_w) // 2
     py = (800 - panel_h) // 2
+    _sw_panel = (px, py, px + panel_w, py + panel_h)
+    content_top = py + 64
+    content_bottom = content_top + view_h
     cv.create_rectangle(px, py, px + panel_w, py + panel_h, fill=P['panel'], outline=P['panel_edge'], width=3)
-    cv.create_text(640, py + 32, text=draw_title_text(sess, panel_w - 24), fill=P['text_title'], font=TITLE_FONT)
     for i, appid in enumerate(sess.apps):
         r, c = divmod(i, cols)
         cx = px + 16 + c * (CARD_W + GAP)
-        cy = py + 64 + r * (CARD_H + GAP)
+        cy = content_top + r * CARD_ROW_H - sess.scroll
+        # All cards are created (tagged) even when offscreen —
+        # fast scrolling moves/shows them without a redraw;
+        # non-fully-visible cards are hidden after the loop.
         sel = (i == sess.sel)
+        rtag = ('swcontent', 'swrow%d' % i)
         cv.create_rectangle(cx, cy, cx + CARD_W, cy + CARD_H,
                             fill=P['card_sel'] if sel else P['card'],
-                            outline=P['accent'] if sel else P['card_edge'], width=3 if sel else 1)
-        ROW_RECTS.append((cx, cy, cx + CARD_W, cy + CARD_H, i))
+                            outline=P['accent'] if sel else P['card_edge'], width=3 if sel else 1,
+                            tag=rtag)
+        if cy >= content_top and cy + CARD_H <= content_bottom:
+            ROW_RECTS.append((cx, cy, cx + CARD_W, cy + CARD_H, i))
         name = sess.names.get(appid, 'App ' + appid)
         thumb = sess.thumbs.get(appid)
         icon = sess.images.get(appid)
         cy_img = cy + 10 + THUMB_H // 2
         if thumb is not None:
-            cv.create_image(cx + CARD_W // 2, cy_img, image=thumb, anchor='center')
+            cv.create_image(cx + CARD_W // 2, cy_img, image=thumb, anchor='center', tag=rtag)
         elif icon is not None:
-            cv.create_image(cx + CARD_W // 2, cy_img, image=icon, anchor='center')
+            cv.create_image(cx + CARD_W // 2, cy_img, image=icon, anchor='center', tag=rtag)
         else:
             cv.create_text(cx + CARD_W // 2, cy_img, text=('▸' if sel else '▫'),
-                           fill=P['text_muted'], font=('Sans', 30), anchor='center')
+                           fill=P['text_muted'], font=('Sans', 30), anchor='center', tag=rtag)
         fg = P['text_sel'] if sel else P['text_name']
         label_y = cy + 10 + THUMB_H + 26
         simg = sess.small_images.get(appid)
@@ -2030,13 +2325,25 @@ def draw(sess):
             tw = NAME_FONT16.measure(label)
             total = simg.width() + 8 + tw
             ix = cx + CARD_W // 2 - total // 2
-            cv.create_image(ix + simg.width() // 2, label_y, image=simg, anchor='center')
+            cv.create_image(ix + simg.width() // 2, label_y, image=simg, anchor='center', tag=rtag)
             cv.create_text(ix + simg.width() + 8, label_y, text=label,
-                           fill=fg, font=('Sans', 16), anchor='w')
+                           fill=fg, font=('Sans', 16), anchor='w', tag=rtag)
         else:
             label = fit_text(name, CARD_W - 20, NAME_FONT16)
             cv.create_text(cx + CARD_W // 2, label_y, text=label,
-                           fill=fg, font=('Sans', 16), anchor='center')
+                           fill=fg, font=('Sans', 16), anchor='center', tag=rtag)
+    _sw_view = (content_top, content_bottom)
+    _sw_vis = {idx for (_x0, _y0, _x1, _y1, idx) in ROW_RECTS}
+    for i in range(len(sess.apps)):
+        if i not in _sw_vis:
+            cv.itemconfigure('swrow%d' % i, state='hidden')
+    if content_h > view_h:
+        _sw_thumb = draw_scrollbar(px + panel_w - 14, content_top + 4, px + panel_w - 5,
+                                   content_bottom - 4, sess.scroll, content_h, view_h, P)
+    else:
+        _sw_thumb = None
+    cv.create_rectangle(px, py, px + panel_w, py + panel_h, outline=P['panel_edge'], width=3)
+    cv.create_text(640, py + 32, text=draw_title_text(sess, panel_w - 24), fill=P['text_title'], font=TITLE_FONT)
     if FOOTER:
         draw_footer(P)
     if volume_open:
@@ -2046,13 +2353,14 @@ def draw(sess):
     root.update_idletasks()
 
 def end_session(commit):
-    global session, volume_open, _vol_drag, bt_open, _footer_pressed
+    global session, volume_open, _vol_drag, bt_open, _footer_pressed, _press_info
     if session is None:
         return
     volume_open = False
     _vol_drag = False
     bt_open = False
     _footer_pressed = None
+    _press_info = None
     flush_volume()
     unsuppress_volume_overlay()
     chosen = session.commit() if commit else (session.cancel() or None)
@@ -2060,9 +2368,12 @@ def end_session(commit):
     mru_push(chosen) if chosen else None
 
 def on_canvas_click(event):
-    global session, volume_open, _vol_drag, _vol_last_pct, bt_open, _footer_pressed
+    global session, volume_open, _vol_drag, _vol_last_pct, bt_open, _footer_pressed, _pointer_down, _press_info
     if session is None:
         return
+    _pointer_down = True
+    _set_cursor_shown(False)  # touches/clicks never draw a cursor
+    _press_info = None
     if volume_open and _slider_panel:
         px0, py0, px1, py1 = _slider_panel
         if px0 <= event.x <= px1 and py0 <= event.y <= py1:
@@ -2074,7 +2385,7 @@ def on_canvas_click(event):
             for rect, delta in ((_slider_minus, -5), (_slider_plus, 5)):
                 rx0, ry0, rx1, ry1 = rect
                 if rx0 <= event.x <= rx1 and ry0 <= event.y <= ry1:
-                    refresh_volume()
+                    refresh_volume(force=True)
                     if volume_pct is not None:
                         apply_volume(volume_pct + delta)
                         log('volume step ->', volume_pct, '% (pending)')
@@ -2090,12 +2401,24 @@ def on_canvas_click(event):
     if bt_open and _bt_panel:
         px0, py0, px1, py1 = _bt_panel
         if px0 <= event.x <= px1 and py0 <= event.y <= py1:
+            scrollable = _bt_content_h > _bt_view_h
+            tap = None
             for (rx0, ry0, rx1, ry1, addr, connected) in _bt_rows:
                 if rx0 <= event.x <= rx1 and ry0 <= event.y <= ry1:
-                    toggle_bluetooth_device(addr, connected)
-                    draw(session)  # show Connecting…/Disconnecting… now
-                    return
-            log('touch bluetooth panel tap (header/body)')
+                    tap = (addr, connected)
+                    break
+            if scrollable:
+                # Defer: this press may become a scroll drag; a
+                # clean tap toggles on release (see on_canvas_release).
+                _press_info = {'target': 'bt', 'tap': tap,
+                               'start_y': event.y, 'last_y': event.y,
+                               'moved': False}
+                return
+            if tap:
+                toggle_bluetooth_device(*tap)
+                draw(session)  # show Connecting…/Disconnecting… now
+            else:
+                log('touch bluetooth panel tap (header/body)')
             return
     if FOOTER and event.y >= 800 - FOOTER_H:
         # The bottom bar is its own touch zone: taps on widgets
@@ -2112,7 +2435,7 @@ def on_canvas_click(event):
                 flush_volume()
             else:
                 bt_open = False
-                refresh_volume()
+                refresh_volume(force=True)
                 volume_open = True
             log('touch footer tap: volume slider ->', volume_open)
             draw(session)
@@ -2132,27 +2455,115 @@ def on_canvas_click(event):
             if _footer_pressed == name:
                 draw(session)
         return
+    g = _switcher_geom(session)
+    scrollable = g['content_h'] > g['view_h']
     for (x0, y0, x1, y1, idx) in ROW_RECTS:
         if x0 <= event.x <= x1 and y0 <= event.y <= y1:
+            if scrollable:
+                # Defer: this press may become a scroll drag; a
+                # clean tap commits on release.
+                _press_info = {'target': 'switcher', 'tap': ('row', idx),
+                               'start_y': event.y, 'last_y': event.y,
+                               'moved': False}
+                return
             session.sel = idx
             log('touch/click row', idx, session.apps[idx] if idx < len(session.apps) else '?')
             end_session(commit=True)
             return
+    if _sw_panel and _sw_panel[0] <= event.x <= _sw_panel[2] and _sw_panel[1] <= event.y <= _sw_panel[3]:
+        # Press inside the panel (gaps/header): consumed, and a
+        # drag from here scrolls when the panel overflows.
+        if scrollable:
+            _press_info = {'target': 'switcher', 'tap': None,
+                           'start_y': event.y, 'last_y': event.y,
+                           'moved': False}
+        return
     if session.via_touch:
         # Tap outside the panel cancels a touch-opened session.
         log('touch outside panel -> cancel')
         end_session(commit=False)
 
-def on_slider_motion(event):
-    global _vol_drag
-    if not _vol_drag or session is None or _slider_track is None:
+def on_canvas_motion(event):
+    global _bt_scroll
+    if session is None:
         return
-    tx0, tx1, tcy = _slider_track
-    apply_volume((event.x - tx0) * 100 / (tx1 - tx0))
-    draw(session)
+    if _vol_drag:
+        if _slider_track is None:
+            return
+        tx0, tx1, tcy = _slider_track
+        apply_volume((event.x - tx0) * 100 / (tx1 - tx0))
+        try:
+            if not _update_slider_fast():
+                draw(session)
+        except Exception as e:
+            log('slider fast update failed, redrawing:', e)
+            draw(session)
+        return
+    if _press_info:
+        if abs(event.y - _press_info['start_y']) > 14:
+            _press_info['moved'] = True
+        if _press_info['moved']:
+            dy = event.y - _press_info['last_y']
+            _press_info['last_y'] = event.y
+            if dy:
+                # Fast path: move tagged items, no redraw (a
+                # full draw is ~200ms — the drag would stutter
+                # at a few fps and lag behind the finger).
+                try:
+                    if _press_info['target'] == 'bt':
+                        scroll_bt_to(_bt_scroll - dy)
+                    else:
+                        scroll_main_to(session.scroll - dy)
+                except Exception as e:
+                    log('fast scroll failed, redrawing:', e)
+                    if _press_info['target'] == 'bt':
+                        _bt_scroll = _clamp_scroll(_bt_scroll - dy, _bt_content_h, _bt_view_h)
+                    else:
+                        g = _switcher_geom(session)
+                        session.scroll = _clamp_scroll(session.scroll - dy,
+                                                       g['content_h'], g['view_h'])
+                    draw(session)
 
-def on_slider_release(event):
-    global _vol_drag, _vol_last_pct, _vol_pending, _footer_pressed
+def on_canvas_cursor_motion(event):
+    # Free mouse movement (no button held): show the cursor.
+    # Touch drags hold the button (_pointer_down), so they
+    # never trigger this and stay cursor-less.
+    if session is not None and not _pointer_down and not _vol_drag:
+        _set_cursor_shown(True)
+
+def on_canvas_wheel(event):
+    global _bt_scroll
+    if session is None:
+        return
+    log('wheel num=%s at %d,%d bt_open=%s volume_open=%s' % (event.num, event.x, event.y, bt_open, volume_open))
+    direction = -1 if event.num == 4 else 1  # Button-4 up, Button-5 down
+    if bt_open and _bt_panel and _bt_panel[0] <= event.x <= _bt_panel[2] \
+            and _bt_panel[1] <= event.y <= _bt_panel[3]:
+        if _bt_content_h > _bt_view_h:
+            try:
+                scroll_bt_to(_bt_scroll + direction * BT_ROW_H)
+            except Exception as e:
+                log('bt fast scroll failed, redrawing:', e)
+                _bt_scroll = _clamp_scroll(_bt_scroll + direction * BT_ROW_H,
+                                           _bt_content_h, _bt_view_h)
+                draw(session)
+        return
+    if volume_open:
+        return
+    g = _switcher_geom(session)
+    if g['content_h'] > g['view_h']:
+        try:
+            if scroll_main_to(session.scroll + direction * g['step']):
+                log('wheel scroll ->', session.scroll)
+        except Exception as e:
+            log('main fast scroll failed, redrawing:', e)
+            session.scroll = _clamp_scroll(session.scroll + direction * g['step'],
+                                           g['content_h'], g['view_h'])
+            draw(session)
+
+def on_canvas_release(event):
+    global _vol_drag, _vol_last_pct, _vol_pending, _footer_pressed, _pointer_down, _press_info, _bt_scroll
+    _pointer_down = False
     if _vol_drag:
         _vol_drag = False
         if volume_pct is not None and volume_pct != _vol_last_pct:
@@ -2160,14 +2571,51 @@ def on_slider_release(event):
             _vol_last_pct = volume_pct
             _vol_pending = False
             log('volume slider released at', volume_pct, '%')
+        if session is not None:
+            try:
+                if not _update_slider_fast():
+                    draw(session)
+            except Exception:
+                draw(session)
+    if _press_info and session is not None:
+        info = _press_info
+        _press_info = None
+        if info['moved']:
+            # Scroll drag finished: snap to the row boundary
+            # via the fast path (no redraw needed).
+            try:
+                if info['target'] == 'bt':
+                    scroll_bt_to(_snap_scroll(_bt_scroll, BT_ROW_H, _bt_content_h, _bt_view_h))
+                else:
+                    g = _switcher_geom(session)
+                    scroll_main_to(_snap_scroll(session.scroll, g['step'],
+                                                g['content_h'], g['view_h']))
+            except Exception as e:
+                log('fast snap failed, redrawing:', e)
+                draw(session)
+        elif info.get('tap'):
+            # Clean tap on a scrollable panel: act now.
+            if info['target'] == 'bt':
+                toggle_bluetooth_device(*info['tap'])
+                draw(session)  # show Connecting…/Disconnecting… now
+            else:
+                idx = info['tap'][1]
+                session.sel = idx
+                log('touch/click row', idx, session.apps[idx] if idx < len(session.apps) else '?')
+                end_session(commit=True)
+    else:
+        _press_info = None
     if _footer_pressed:
         _footer_pressed = None
         if session is not None:
             draw(session)
 
 cv.bind('<Button-1>', on_canvas_click)
-cv.bind('<B1-Motion>', on_slider_motion)
-cv.bind('<ButtonRelease-1>', on_slider_release)
+cv.bind('<B1-Motion>', on_canvas_motion)
+cv.bind('<ButtonRelease-1>', on_canvas_release)
+cv.bind('<Motion>', on_canvas_cursor_motion)
+cv.bind('<Button-4>', on_canvas_wheel)
+cv.bind('<Button-5>', on_canvas_wheel)
 
 def poll_events():
     global session, alt_down, shift_down, meta_down_at, meta_other, _footer_stamp, volume_open, _focus_stolen, bt_open
@@ -2243,7 +2691,7 @@ def poll_events():
                     # a blind Enter/Esc/Tab close or cycle it.
                     continue
                 if volume_open and name in ('LEFT', 'RIGHT', 'UP', 'DOWN'):
-                    refresh_volume()
+                    refresh_volume(force=True)
                     if volume_pct is not None:
                         apply_volume(volume_pct + (5 if name in ('RIGHT', 'UP') else -5))
                         draw(session)
@@ -2267,12 +2715,15 @@ def poll_events():
                 if name == 'TAB':
                     step = -1 if shift_down else 1
                     session.sel = (session.sel + step) % len(session.apps)
+                    _ensure_sel_visible(session)
                     draw(session)
                 elif session.sticky and name in ('DOWN', 'RIGHT'):
                     session.sel = (session.sel + 1) % len(session.apps)
+                    _ensure_sel_visible(session)
                     draw(session)
                 elif session.sticky and name in ('UP', 'LEFT'):
                     session.sel = (session.sel - 1) % len(session.apps)
+                    _ensure_sel_visible(session)
                     draw(session)
                 elif name == 'ESC':
                     end_session(commit=False)
