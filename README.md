@@ -116,7 +116,9 @@ changes.
   the speaker to mute; arrow keys adjust while it is open), and
   the icon reflects mute/level. Bluetooth lists paired devices
   with connected ones marked; tapping a device connects it (or
-  disconnects it when already connected) via `bluetoothctl`.
+  disconnects it when already connected) via `bluetoothctl`,
+  and a button at the bottom of the panel opens Steam's own
+  Bluetooth settings page for pairing new devices.
   The switcher panel and the Bluetooth list are capped in height
   (close to their typical sizes) and scroll with the mouse wheel
   or a touch drag when they overflow; the mouse cursor appears

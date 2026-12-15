@@ -72,6 +72,7 @@ STR = {
            'hint_touch': '  (tap an app to switch)', 'empty': '(no windows)',
            'bt_connected': 'Connected', 'bt_paired': 'Paired',
            'bt_connecting': 'Connecting…', 'bt_disconnecting': 'Disconnecting…',
+           'bt_new_device': 'Connect new device',
            'bt_none': '(no paired devices)', 'bt_on': 'On', 'bt_off': 'Off',
            'bt_more': '+%d more',
            'wd': ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'],
@@ -82,6 +83,7 @@ STR = {
            'hint_touch': '  (toque em um app para trocar)', 'empty': '(nenhuma janela)',
            'bt_connected': 'Conectado', 'bt_paired': 'Pareado',
            'bt_connecting': 'Conectando…', 'bt_disconnecting': 'Desconectando…',
+           'bt_new_device': 'Conectar novo dispositivo',
            'bt_none': '(nenhum dispositivo pareado)', 'bt_on': 'Ligado', 'bt_off': 'Desligado',
            'bt_more': '+%d mais',
            'wd': ['seg', 'ter', 'qua', 'qui', 'sex', 'sáb', 'dom'],
@@ -458,6 +460,28 @@ def cdp_open_menu(which):
         log('menu gesture', which, '->', _cdp_evaluate(expr))
     except Exception as e:
         log('menu gesture', which, 'CDP fail:', e)
+
+def cdp_open_bluetooth_settings():
+    """Open Steam's own Settings > Bluetooth page (pairing new
+    devices happens there). The Navigator's Settings route
+    dispatch takes the section name as a string argument:
+    nav.Settings('Bluetooth') -> /settings/bluetooth."""
+    expr = ("(()=>{const m=window.SteamUIStore&&window.SteamUIStore.m_WindowStore&&"
+            "window.SteamUIStore.m_WindowStore.MainWindowInstance;"
+            "const nav=m&&m.Navigator; if(!nav||typeof nav.Settings!=='function') return 'no-nav';"
+            "nav.Settings('Bluetooth'); return 'ok';})()")
+    try:
+        log('open bluetooth settings ->', _cdp_evaluate(expr))
+    except Exception as e:
+        log('open bluetooth settings CDP fail:', e)
+
+def open_steam_bluetooth():
+    """Button action from the BT panel: close the switcher
+    session (restoring the previous baselayer), then navigate
+    Steam itself to its Bluetooth settings page."""
+    if session is not None:
+        end_session(commit=False)
+    threading.Thread(target=cdp_open_bluetooth_settings, daemon=True).start()
 
 # ---------------- Steam theme palette ----------------
 # The switcher follows the Steam client's CSS custom properties (the
@@ -1338,6 +1362,7 @@ _bt_thumb = None  # draw_scrollbar info for the bluetooth panel
 _bt_view = (0, 0)  # (content_top, content_bottom) of the BT list
 _bt_vis = set()  # BT device rows currently shown (fully visible)
 _bt_devs = []  # device list from the last BT panel draw
+_bt_button = None  # (x0, y0, x1, y1) of the "new device" button
 
 def _clamp_scroll(offset, content_h, view_h):
     return max(0, min(int(offset), max(0, content_h - view_h)))
@@ -2015,7 +2040,7 @@ def draw_bluetooth_panel(P):
     toggle_bluetooth_device). The panel height is capped at
     MAX_ROWS rows (its previous height); longer lists scroll
     by mouse wheel / touch drag instead of truncating."""
-    global _bt_panel, _bt_rows, _bt_scroll, _bt_content_h, _bt_view_h, _bt_thumb, _bt_view, _bt_vis, _bt_devs
+    global _bt_panel, _bt_rows, _bt_scroll, _bt_content_h, _bt_view_h, _bt_thumb, _bt_view, _bt_vis, _bt_devs, _bt_button
     _bt_rows = []
     _bt_vis = set()
     # Cached state (5s TTL): opening the panel and toggle
@@ -2031,7 +2056,8 @@ def draw_bluetooth_panel(P):
     view_h = max(ROW_H, min(len(devs), MAX_ROWS) * ROW_H) if devs else ROW_H
     _bt_content_h, _bt_view_h = content_h, view_h
     _bt_scroll = _clamp_scroll(_bt_scroll, content_h, view_h)
-    panel_h = HEADER_H + view_h + 12
+    BUTTON_H = 56
+    panel_h = HEADER_H + view_h + 12 + BUTTON_H + 12
     x0 = (1280 - W) // 2
     x1 = x0 + W
     y1 = 800 - FOOTER_H - 16
@@ -2085,6 +2111,15 @@ def draw_bluetooth_panel(P):
                                    _bt_scroll, content_h, view_h, P)
     else:
         _bt_thumb = None
+    # "Connect new device" button: leaves the switcher and opens
+    # Steam's own Bluetooth settings page for pairing.
+    by0 = content_bottom + 12
+    _bt_button = (x0 + 12, by0, x1 - 12, by0 + BUTTON_H)
+    cv.create_rectangle(_bt_button[0], by0, _bt_button[2], by0 + BUTTON_H,
+                        fill=_mix(P['accent'], P['panel'], 0.22), outline=P['accent'], width=2)
+    cv.create_text(640, by0 + BUTTON_H // 2,
+                   text=fit_text('+  ' + STR['bt_new_device'], W - 64, PANEL_FONT),
+                   fill=P['text_title'], font=('Sans', 20, 'bold'), anchor='center')
     cv.create_rectangle(x0, y0, x1, y1, outline=P['panel_edge'], width=3)
     draw_placeholder_bluetooth(x0 + 36, y0 + HEADER_H // 2, P['accent'] if powered else P['text_muted'])
     cv.create_text(x0 + 64, y0 + HEADER_H // 2, text='Bluetooth', fill=P['text_title'],
@@ -2401,6 +2436,11 @@ def on_canvas_click(event):
     if bt_open and _bt_panel:
         px0, py0, px1, py1 = _bt_panel
         if px0 <= event.x <= px1 and py0 <= event.y <= py1:
+            if _bt_button and _bt_button[0] <= event.x <= _bt_button[2] \
+                    and _bt_button[1] <= event.y <= _bt_button[3]:
+                log('touch bluetooth new-device button -> Steam Bluetooth settings')
+                open_steam_bluetooth()
+                return
             scrollable = _bt_content_h > _bt_view_h
             tap = None
             for (rx0, ry0, rx1, ry1, addr, connected) in _bt_rows:
