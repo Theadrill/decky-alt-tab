@@ -71,6 +71,7 @@ STR = {
            'hint_sticky': '  (Enter confirms, Esc cancels)',
            'hint_touch': '  (tap an app to switch)', 'empty': '(no windows)',
            'bt_connected': 'Connected', 'bt_paired': 'Paired',
+           'bt_connecting': 'Connecting…', 'bt_disconnecting': 'Disconnecting…',
            'bt_none': '(no paired devices)', 'bt_on': 'On', 'bt_off': 'Off',
            'bt_more': '+%d more',
            'wd': ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'],
@@ -80,6 +81,7 @@ STR = {
            'hint_sticky': '  (Enter confirma, Esc cancela)',
            'hint_touch': '  (toque em um app para trocar)', 'empty': '(nenhuma janela)',
            'bt_connected': 'Conectado', 'bt_paired': 'Pareado',
+           'bt_connecting': 'Conectando…', 'bt_disconnecting': 'Desconectando…',
            'bt_none': '(nenhum dispositivo pareado)', 'bt_on': 'Ligado', 'bt_off': 'Desligado',
            'bt_more': '+%d mais',
            'wd': ['seg', 'ter', 'qua', 'qui', 'sex', 'sáb', 'dom'],
@@ -1280,6 +1282,9 @@ bt_open = False
 _bt_panel = None  # (x0, y0, x1, y1) of the bluetooth list panel
 _bt_cache = None  # (devices, powered) from read_bluetooth()
 _bt_cache_ts = 0.0
+_bt_rows = []  # (x0, y0, x1, y1, addr, connected) touch targets, set by draw
+_bt_pending = {}  # addr -> 'connect'/'disconnect' while bluetoothctl runs
+_bt_done = queue.Queue()  # (addr, action, detail) worker -> poll_events
 _footer_pressed = None  # footer widget currently being touched (press feedback)
 _haptic_dev = None
 _haptic_eid = None
@@ -1613,6 +1618,49 @@ def _bt_state(force=False):
         _bt_cache_ts = now
     return _bt_cache
 
+def _bt_toggle_worker(addr, action):
+    """Runs bluetoothctl connect/disconnect off the UI thread
+    (a connect attempt can block for seconds)."""
+    try:
+        r = subprocess.run(['bluetoothctl', action, addr],
+                           capture_output=True, text=True, timeout=30)
+        out = ((r.stdout or '') + (r.stderr or '')).strip()
+        detail = ' | '.join(out.splitlines()[-2:]) or ('rc=%d' % r.returncode)
+    except Exception as e:
+        detail = 'err: %s' % e
+    _bt_done.put((addr, action, detail))
+
+def toggle_bluetooth_device(addr, connected):
+    """Tap on a paired-device row toggles it: connected ->
+    disconnect, paired-only -> connect. Runs in the background;
+    the row shows Connecting…/Disconnecting… until done."""
+    if addr in _bt_pending:
+        log('bluetooth toggle ignored (%s already %s)' % (addr, _bt_pending[addr]))
+        return
+    if not _bt_state()[1]:
+        log('bluetooth toggle ignored (%s): adapter off' % addr)
+        return
+    action = 'disconnect' if connected else 'connect'
+    _bt_pending[addr] = action
+    log('bluetooth %s -> %s' % (action, addr))
+    threading.Thread(target=_bt_toggle_worker, args=(addr, action),
+                     daemon=True).start()
+
+def _drain_bt_done():
+    """Main-thread drain of finished toggle workers: clears the
+    pending markers and refreshes the cached device state."""
+    changed = False
+    while True:
+        try:
+            addr, action, detail = _bt_done.get_nowait()
+        except queue.Empty:
+            break
+        _bt_pending.pop(addr, None)
+        log('bluetooth %s done %s: %s' % (action, addr, detail))
+        _bt_state(force=True)
+        changed = True
+    return changed
+
 def haptic_pulse():
     """Short rumble pulse for touch feedback on footer widgets.
     Uses the Steam Input virtual pad's FF_RUMBLE effect (the
@@ -1724,10 +1772,12 @@ def draw_volume_slider(P):
                    font=('Sans', 21, 'bold'), anchor='e')
 
 def draw_bluetooth_panel(P):
-    """Paired-devices list above the bottom bar. Display only for
-    now: connected devices are marked with a check; taps on rows
-    do nothing yet (no connect/disconnect logic)."""
-    global _bt_panel
+    """Paired-devices list above the bottom bar. Connected
+    devices are marked with a check; tapping a row toggles
+    connect/disconnect for that device (see
+    toggle_bluetooth_device)."""
+    global _bt_panel, _bt_rows
+    _bt_rows = []
     devs, powered = _bt_state(force=True)
     W = 620
     HEADER_H = 48
@@ -1755,11 +1805,19 @@ def draw_bluetooth_panel(P):
             cv.create_text(640, cy, text=STR['bt_none'], fill=P['text_muted'], font=FOOTER_FONT, anchor='center')
             continue
         name, addr, connected = dev
-        draw_placeholder_bluetooth(x0 + 36, cy, P['accent'] if connected else P['text_muted'])
+        _bt_rows.append((x0, y0 + HEADER_H + i * ROW_H, x1,
+                         y0 + HEADER_H + (i + 1) * ROW_H, addr, connected))
+        pending = _bt_pending.get(addr)
+        draw_placeholder_bluetooth(x0 + 36, cy,
+                                   P['accent'] if (connected and not pending) else P['text_muted'])
         fg = P['text_title'] if connected else P['text_name']
         label = fit_text(name, W - 72 - 150, PANEL_FONT)
         cv.create_text(x0 + 72, cy, text=label, fill=fg, font=PANEL_FONT, anchor='w')
-        if connected:
+        if pending:
+            cv.create_text(x1 - 20, cy,
+                           text=STR['bt_connecting' if pending == 'connect' else 'bt_disconnecting'],
+                           fill=P['text_muted'], font=FOOTER_FONT, anchor='e')
+        elif connected:
             cv.create_line([(x1 - 158, cy), (x1 - 150, cy + 7), (x1 - 136, cy - 10)],
                            fill=P['accent'], width=4, capstyle='projecting', joinstyle='round')
             cv.create_text(x1 - 128, cy, text=STR['bt_connected'], fill=P['accent'],
@@ -2032,7 +2090,12 @@ def on_canvas_click(event):
     if bt_open and _bt_panel:
         px0, py0, px1, py1 = _bt_panel
         if px0 <= event.x <= px1 and py0 <= event.y <= py1:
-            log('touch bluetooth panel tap (no connect logic yet)')
+            for (rx0, ry0, rx1, ry1, addr, connected) in _bt_rows:
+                if rx0 <= event.x <= rx1 and ry0 <= event.y <= ry1:
+                    toggle_bluetooth_device(addr, connected)
+                    draw(session)  # show Connecting…/Disconnecting… now
+                    return
+            log('touch bluetooth panel tap (header/body)')
             return
     if FOOTER and event.y >= 800 - FOOTER_H:
         # The bottom bar is its own touch zone: taps on widgets
@@ -2228,6 +2291,10 @@ def poll_events():
     if session is not None and FOOTER and session.apps:
         if time.strftime('%Y%m%d%H%M') != _footer_stamp:
             draw(session)
+    # Finished bluetooth connect/disconnect workers: refresh the
+    # panel state on the main thread (workers never touch Tk).
+    if _drain_bt_done() and session is not None and bt_open:
+        draw(session)
     root.after(25, poll_events)
 
 def cleanup(*_):

@@ -115,9 +115,10 @@ changes.
   the bar (drag to set the default sink via PipeWire/`wpctl`, tap
   the speaker to mute; arrow keys adjust while it is open), and
   the icon reflects mute/level. Bluetooth lists paired devices
-  with connected ones marked (display only for now — no
-  connect/disconnect yet). Wi-Fi is still a dimmed placeholder;
-  next step is wiring its real state in, one widget at a time.
+  with connected ones marked; tapping a device connects it (or
+  disconnects it when already connected) via `bluetoothctl`.
+  Wi-Fi is still a dimmed placeholder; next step is wiring its
+  real state in, one widget at a time.
 - The touch edge gesture (bottom/top edge swipe, corner swipe/tap,
   selectable in the menu) is implemented; see "How it works" for
   the one-time udev rule it needs.
