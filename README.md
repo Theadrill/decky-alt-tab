@@ -127,8 +127,13 @@ changes.
   (close to their typical sizes) and scroll with the mouse wheel
   or a touch drag when they overflow; the mouse cursor appears
   while the mouse moves and hides again on touch. Wi-Fi is
-  still a dimmed placeholder; next step is wiring its real
-  state in, one widget at a time.
+  live too: the icon reflects the radio state, tapping it lists
+  saved networks (connected one marked; tap to
+  connect/disconnect via Steam's network API — the daemon's
+  service context is denied by Polkit for `nmcli`), with a
+  header power toggle for the radio (Bluetooth's header has
+  one too), and a button opens Steam's Internet settings
+  page to find/join new networks.
 - The touch edge gesture (bottom/top edge swipe, corner swipe/tap,
   selectable in the menu) is implemented; see "How it works" for
   the one-time udev rule it needs.

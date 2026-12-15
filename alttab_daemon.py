@@ -74,6 +74,8 @@ STR = {
            'bt_connecting': 'Connecting…', 'bt_disconnecting': 'Disconnecting…',
            'bt_new_device': 'Connect new device',
            'vol_no_apps': '(no apps playing)', 'vol_back': 'Back',
+           'wifi_saved': 'Saved', 'wifi_none': '(no saved networks)',
+           'wifi_new': 'Find new networks',
            'bt_none': '(no paired devices)', 'bt_on': 'On', 'bt_off': 'Off',
            'bt_more': '+%d more',
            'wd': ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'],
@@ -86,6 +88,8 @@ STR = {
            'bt_connecting': 'Conectando…', 'bt_disconnecting': 'Desconectando…',
            'bt_new_device': 'Conectar novo dispositivo',
            'vol_no_apps': '(nenhum app tocando)', 'vol_back': 'Voltar',
+           'wifi_saved': 'Salva', 'wifi_none': '(nenhuma rede salva)',
+           'wifi_new': 'Procurar novas redes',
            'bt_none': '(nenhum dispositivo pareado)', 'bt_on': 'Ligado', 'bt_off': 'Desligado',
            'bt_more': '+%d mais',
            'wd': ['seg', 'ter', 'qua', 'qui', 'sex', 'sáb', 'dom'],
@@ -463,19 +467,22 @@ def cdp_open_menu(which):
     except Exception as e:
         log('menu gesture', which, 'CDP fail:', e)
 
-def cdp_open_bluetooth_settings():
-    """Open Steam's own Settings > Bluetooth page (pairing new
-    devices happens there). The Navigator's Settings route
-    dispatch takes the section name as a string argument:
-    nav.Settings('Bluetooth') -> /settings/bluetooth."""
+def _cdp_open_steam_settings(section):
+    """Open one of Steam's own Settings pages. The Navigator's
+    Settings route dispatch takes the section name as a string
+    argument: nav.Settings('Bluetooth') -> /settings/bluetooth,
+    nav.Settings('Internet') -> /settings/internet."""
     expr = ("(()=>{const m=window.SteamUIStore&&window.SteamUIStore.m_WindowStore&&"
             "window.SteamUIStore.m_WindowStore.MainWindowInstance;"
             "const nav=m&&m.Navigator; if(!nav||typeof nav.Settings!=='function') return 'no-nav';"
-            "nav.Settings('Bluetooth'); return 'ok';})()")
+            "nav.Settings('%s'); return 'ok';})()" % section)
     try:
-        log('open bluetooth settings ->', _cdp_evaluate(expr))
+        log('open steam settings', section, '->', _cdp_evaluate(expr))
     except Exception as e:
-        log('open bluetooth settings CDP fail:', e)
+        log('open steam settings', section, 'CDP fail:', e)
+
+def cdp_open_bluetooth_settings():
+    _cdp_open_steam_settings('Bluetooth')
 
 def open_steam_bluetooth():
     """Button action from the BT panel: close the switcher
@@ -484,6 +491,16 @@ def open_steam_bluetooth():
     if session is not None:
         end_session(commit=False)
     threading.Thread(target=cdp_open_bluetooth_settings, daemon=True).start()
+
+def open_steam_wifi():
+    """Button action from the Wi-Fi panel: close the switcher
+    session, then navigate Steam itself to its Internet
+    settings page (scanning/joining new networks happens
+    there, with the gamepad keyboard for passwords)."""
+    if session is not None:
+        end_session(commit=False)
+    threading.Thread(target=_cdp_open_steam_settings, args=('Internet',),
+                     daemon=True).start()
 
 # ---------------- Steam theme palette ----------------
 # The switcher follows the Steam client's CSS custom properties (the
@@ -1216,7 +1233,7 @@ def focusable_apps():
 # ---------------- session state ----------------
 class Session:
     def __init__(self, sticky, via_touch=False):
-        global volume_open, _vol_drag, _vol_pending, bt_open, _footer_pressed, _bt_scroll, _press_info, _vol_popup_group, _vol_scroll, _vol_drag_app
+        global volume_open, _vol_drag, _vol_pending, bt_open, _footer_pressed, _bt_scroll, _press_info, _vol_popup_group, _vol_scroll, _vol_drag_app, wifi_open, _wifi_scroll
         volume_open = False
         _vol_drag = False
         _vol_pending = False
@@ -1227,6 +1244,8 @@ class Session:
         _vol_popup_group = None
         _vol_scroll = 0
         _vol_drag_app = None
+        wifi_open = False
+        _wifi_scroll = 0
         _set_cursor_shown(False)
         suppress_volume_overlay()
         self.sticky = sticky
@@ -1398,6 +1417,23 @@ _bt_view = (0, 0)  # (content_top, content_bottom) of the BT list
 _bt_vis = set()  # BT device rows currently shown (fully visible)
 _bt_devs = []  # device list from the last BT panel draw
 _bt_button = None  # (x0, y0, x1, y1) of the "new device" button
+_bt_power_btn = None  # header power toggle rect (Bluetooth panel)
+wifi_open = False
+_wifi_panel = None  # (x0, y0, x1, y1) of the wifi list panel
+_wifi_rows = []  # (x0, y0, x1, y1, name, connected) touch targets
+_wifi_cache = None  # (networks, radio_on) from read_wifi()
+_wifi_cache_ts = 0.0
+_wifi_scroll = 0
+_wifi_content_h = 0
+_wifi_view_h = 0
+_wifi_thumb = None
+_wifi_view = (0, 0)
+_wifi_vis = set()
+_wifi_nets = []  # network list from the last wifi panel draw
+_wifi_button = None  # (x0, y0, x1, y1) of the "find networks" button
+_wifi_power_btn = None  # header power toggle rect (Wi-Fi panel)
+_wifi_pending = {}  # name -> 'connect'/'disconnect' while nmcli runs
+_wifi_done = queue.Queue()  # (name, action, detail) worker -> poll_events
 
 def _clamp_scroll(offset, content_h, view_h):
     return max(0, min(int(offset), max(0, content_h - view_h)))
@@ -1423,6 +1459,24 @@ def draw_scrollbar(x0, y0, x1, y1, offset, content_h, view_h, P):
     tid = cv.create_rectangle(x0 + 2, ty, x1 - 2, ty + th,
                               fill=_mix(P['accent'], P['panel'], 0.55), outline='')
     return (tid, x0 + 2, y0, y1, th)
+
+def _draw_power_toggle(cx, cy, on, pending, P):
+    """Steam-style switch (pill track + knob) for panel headers:
+    accent-filled when on, card-grey when off, knob on the
+    matching side; dimmed while a power change is in flight.
+    Colors come from the theme palette like everything else.
+    Returns the toggle's hit rect."""
+    w, h, r = 56, 28, 11
+    x0, y0 = cx - w // 2, cy - h // 2
+    fill = P['accent'] if on else P['card']
+    if pending:
+        fill = _mix(fill, P['panel'], 0.5)
+    cv.create_polygon(_footer_pill_pts(x0 - 4, y0 - 6, x0 + w + 4, y0 + h + 6),
+                      fill=fill, outline=P['card_edge'] if not on else P['accent'], width=2)
+    knob_cx = x0 + w - r - 2 if on else x0 + r + 2
+    cv.create_oval(knob_cx - r, cy - r, knob_cx + r, cy + r,
+                   fill=P['text_title'], outline=P['card_edge'], width=1)
+    return (x0, y0, x0 + w, y0 + h)
 
 def _move_thumb(info, offset, content_h, view_h):
     if not info:
@@ -2145,6 +2199,225 @@ def _drain_bt_done():
         changed = True
     return changed
 
+def _net_store_expr():
+    """JS expression resolving Steam's network store singleton
+    (locates its webpack module by its Connect() debug string,
+    like the audio-store hunt; stashes window.__alttabNetStore)."""
+    return ("(()=>{if(window.__alttabNetStore) return window.__alttabNetStore;"
+            "if(!window.__wreq){try{window.webpackChunksteamui=window.webpackChunksteamui||[];"
+            "window.webpackChunksteamui.push([[987654325],{987654325:(m,e,r)=>{window.__wreq=r;}},(r)=>{}]);}catch(e){}}"
+            "const req=window.__wreq; if(!req) return null;"
+            "for(const id in req.m){let src=''; try{src=String(req.m[id]);}catch(e){continue}"
+            "if(!src.includes('Connecting to a network with params')) continue;"
+            "try{const m=req(id); for(const k in m){const ex=m[k];"
+            "if(ex&&typeof ex.Get==='function'){const s=ex.Get();"
+            "if(s&&typeof s.SetWifiEnabled==='function'&&typeof s.Connect==='function')"
+            "{window.__alttabNetStore=s; return s;}}}}catch(e){}}"
+            "return null;})()")
+
+def _prime_net_store():
+    try:
+        _cdp_evaluate(_net_store_expr(), timeout=15)
+    except Exception as e:
+        log('net store prime failed:', e)
+
+def _fetch_steam_nets():
+    """{radio, nets:[{name,conn,dev,wap}]} from Steam's network
+    store (saved wireless APs it currently knows), or None when
+    unavailable (CDP/Steam down)."""
+    expr = ("(()=>{const s=%s; if(!s) return null; const out=[];"
+            "try{for(const k of s.m_mapNetworkAccessPoints.keys()){"
+            "const ap=s.GetAccessPoint(k);"
+            "if(ap&&ap.type===2&&ap.isSaved) out.push({name:ap.displayName,"
+            "conn:ap.isConnected,dev:ap.deviceId,wap:ap.deviceWapId});}}catch(e){}"
+            "return {radio:!!s.m_bWifiEnabled, nets:out};})()" % _net_store_expr())
+    try:
+        r = _cdp_evaluate(expr, timeout=8)
+    except Exception:
+        return None
+    return r if isinstance(r, dict) else None
+
+def read_wifi():
+    """(saved wireless networks, radio_on) for the Wi-Fi panel.
+    The DISPLAY list comes from NetworkManager (every saved
+    802-11-wireless profile, connected first); connect/
+    disconnect goes through Steam's own network API (the
+    daemon's service context is denied by Polkit for nmcli
+    connection up/down: 'Not authorized to control
+    networking'), so each entry also carries the Steam
+    device/wap ids when Steam knows the AP (in range)."""
+    radio = False
+    nets = []
+    try:
+        out = subprocess.run(['nmcli', 'radio', 'wifi'],
+                             capture_output=True, text=True, timeout=5,
+                             env=_audio_env()).stdout.strip()
+        radio = out == 'enabled'
+    except Exception:
+        pass
+    try:
+        out = subprocess.run(['nmcli', '-t', '-f', 'NAME,TYPE,ACTIVE', 'connection', 'show'],
+                             capture_output=True, text=True, timeout=5,
+                             env=_audio_env()).stdout
+        for line in out.splitlines():
+            parts = re.split(r'(?<!\\):', line.strip())
+            if len(parts) != 3:
+                continue
+            name = parts[0].replace('\\:', ':').replace('\\\\', '\\')
+            if parts[1] == '802-11-wireless':
+                nets.append({'name': name, 'conn': parts[2] == 'yes',
+                             'dev': None, 'wap': None})
+    except Exception:
+        pass
+    steam = _fetch_steam_nets()
+    if steam is not None:
+        radio = bool(steam.get('radio'))
+        by_name = {n.get('name'): n for n in steam.get('nets', [])}
+        seen = set()
+        for n in nets:
+            s = by_name.get(n['name'])
+            if s:
+                n['dev'], n['wap'] = s.get('dev'), s.get('wap')
+                # Connected = NM says active OR Steam says
+                # connected: right after radio-on Steam's flag
+                # lags the association, and overwriting NM's
+                # True with Steam's False hid the network.
+                n['conn'] = bool(n['conn'] or s.get('conn'))
+                seen.add(n['name'])
+        for s in steam.get('nets', []):
+            if s.get('name') not in seen:
+                nets.append({'name': s.get('name'), 'conn': bool(s.get('conn')),
+                             'dev': s.get('dev'), 'wap': s.get('wap')})
+        nets = [n for n in nets if n['name']]
+    nets.sort(key=lambda n: (not n['conn'], n['name'].lower()))
+    return nets, radio
+
+def _wifi_state(force=False):
+    global _wifi_cache, _wifi_cache_ts
+    now = time.time()
+    if force or _wifi_cache is None or now - _wifi_cache_ts > 5:
+        _wifi_cache = read_wifi()
+        _wifi_cache_ts = now
+    return _wifi_cache
+
+def _wifi_toggle_worker(name, action, devid, wap):
+    """Connect/disconnect via Steam's network API off the UI
+    thread (an attempt can take seconds; the awaited native
+    call settles when Steam reports the result)."""
+    try:
+        if devid is None:
+            detail = 'steam does not know this AP (out of range?)'
+        elif action == 'connect':
+            expr = ("(()=>{const s=%s; if(!s) return 'no-store';"
+                    "return s.Connect({deviceId:%d,deviceWapId:%d});})()"
+                    % (_net_store_expr(), int(devid), int(wap or 0)))
+            detail = 'connect -> %s' % _cdp_evaluate(expr, timeout=35)
+        else:
+            expr = ("(()=>window.SteamClient.System.Network.Device.Disconnect(%d))()"
+                    % int(devid))
+            detail = 'disconnect -> %s' % _cdp_evaluate(expr, timeout=20)
+    except Exception as e:
+        detail = 'err: %s' % e
+    _wifi_done.put((name, action, detail))
+
+def toggle_wifi_network(name, connected, devid=None, wap=None):
+    """Tap on a saved-network row toggles it: connected ->
+    disconnect, saved -> connect (background Steam network
+    API; the row shows Connecting…/Disconnecting… until done)."""
+    if name in _wifi_pending:
+        log('wifi toggle ignored (%s already %s)' % (name, _wifi_pending[name]))
+        return
+    if not _wifi_state()[1]:
+        log('wifi toggle ignored (%s): radio off' % name)
+        return
+    action = 'disconnect' if connected else 'connect'
+    _wifi_pending[name] = action
+    log('wifi %s -> %s' % (action, name))
+    threading.Thread(target=_wifi_toggle_worker, args=(name, action, devid, wap),
+                     daemon=True).start()
+
+def toggle_wifi_power():
+    """Header switch: enable/disable the Wi-Fi radio via
+    Steam's SetWifiEnabled (background; drain refreshes)."""
+    if '__radio__' in _wifi_pending:
+        log('wifi power toggle ignored (already %s)' % _wifi_pending['__radio__'])
+        return
+    target = not _wifi_state()[1]
+    _wifi_pending['__radio__'] = 'on' if target else 'off'
+    log('wifi radio ->', 'on' if target else 'off')
+    def run():
+        try:
+            expr = ("(()=>{window.SteamClient.System.Network.SetWifiEnabled(%s);"
+                    "return 'sent';})()" % ('true' if target else 'false'))
+            detail = _cdp_evaluate(expr, timeout=15)
+            # SetWifiEnabled is fire-and-forget and the radio
+            # settles asynchronously in Steam's service — wait
+            # until the store reports the target state before
+            # the main thread redraws, or the switch snaps back
+            # to the stale state (needed a second tap to show
+            # "off"). Bluetooth needed no wait: bluetoothctl
+            # blocks until the adapter settles. When turning
+            # ON, also wait until a network actually shows as
+            # connected (association lags the radio flag) or
+            # the panel redraws with no network marked.
+            deadline = time.time() + (12 if target else 8)
+            while time.time() < deadline:
+                st = _fetch_steam_nets()
+                if st is not None and bool(st.get('radio')) == target:
+                    if not target:
+                        break
+                    if any(n.get('conn') for n in st.get('nets', [])):
+                        break
+                    try:
+                        act = subprocess.run(
+                            ['nmcli', '-t', '-f', 'NAME,TYPE', 'connection', 'show', '--active'],
+                            capture_output=True, text=True, timeout=5,
+                            env=_audio_env()).stdout
+                        if '802-11-wireless' in act:
+                            break
+                    except Exception:
+                        pass
+                time.sleep(0.25)
+        except Exception as e:
+            detail = 'err: %s' % e
+        _wifi_done.put(('__radio__', 'on' if target else 'off', detail))
+    threading.Thread(target=run, daemon=True).start()
+
+def toggle_bluetooth_power():
+    """Header switch: BT adapter power on/off via bluetoothctl
+    (background; the drain refreshes the header state)."""
+    if '__power__' in _bt_pending:
+        log('bt power toggle ignored (already %s)' % _bt_pending['__power__'])
+        return
+    target = not _bt_state()[1]
+    _bt_pending['__power__'] = 'on' if target else 'off'
+    log('bluetooth power ->', 'on' if target else 'off')
+    def run():
+        try:
+            r = subprocess.run(['bluetoothctl', 'power', 'on' if target else 'off'],
+                               capture_output=True, text=True, timeout=15,
+                               env=_audio_env())
+            out = ((r.stdout or '') + (r.stderr or '')).strip()
+            detail = ' | '.join(out.splitlines()[-2:]) or ('rc=%d' % r.returncode)
+        except Exception as e:
+            detail = 'err: %s' % e
+        _bt_done.put(('__power__', 'on' if target else 'off', detail))
+    threading.Thread(target=run, daemon=True).start()
+
+def _drain_wifi():
+    """Main-thread drain of finished wifi toggle workers."""
+    changed = False
+    while True:
+        try:
+            name, action, detail = _wifi_done.get_nowait()
+        except queue.Empty:
+            break
+        _wifi_pending.pop(name, None)
+        log('wifi %s done %s: %s' % (action, name, detail))
+        _wifi_state(force=True)
+        changed = True
+    return changed
+
 def haptic_pulse():
     """Short rumble pulse for touch feedback on footer widgets.
     Uses the Steam Input virtual pad's FF_RUMBLE effect (the
@@ -2179,15 +2452,18 @@ def haptic_pulse():
         _haptic_tried = False
 
 def draw_placeholder_wifi(cx, fy, color):
-    """Wi-Fi fan icon. Placeholder: no radio state behind it yet."""
+    """Wi-Fi fan icon. Returns the created item ids (for
+    tagging by callers in the scrollable wifi panel)."""
     doty = fy + 13
+    ids = []
     for r in (10, 18, 26):
         pts = []
         for deg in range(45, 136, 9):
             a = math.radians(deg)
             pts += [cx + r * math.cos(a), doty - r * math.sin(a)]
-        cv.create_line(pts, fill=color, width=3)
-    cv.create_oval(cx - 3.5, doty - 3.5, cx + 3.5, doty + 3.5, fill=color, outline='')
+        ids.append(cv.create_line(pts, fill=color, width=3))
+    ids.append(cv.create_oval(cx - 3.5, doty - 3.5, cx + 3.5, doty + 3.5, fill=color, outline=''))
+    return ids
 
 def draw_placeholder_bluetooth(cx, fy, color):
     """Bluetooth bind-rune icon. Placeholder: no radio state yet.
@@ -2461,7 +2737,7 @@ def draw_bluetooth_panel(P):
     toggle_bluetooth_device). The panel height is capped at
     MAX_ROWS rows (its previous height); longer lists scroll
     by mouse wheel / touch drag instead of truncating."""
-    global _bt_panel, _bt_rows, _bt_scroll, _bt_content_h, _bt_view_h, _bt_thumb, _bt_view, _bt_vis, _bt_devs, _bt_button
+    global _bt_panel, _bt_rows, _bt_scroll, _bt_content_h, _bt_view_h, _bt_thumb, _bt_view, _bt_vis, _bt_devs, _bt_button, _bt_power_btn
     _bt_rows = []
     _bt_vis = set()
     # Cached state (5s TTL): opening the panel and toggle
@@ -2545,9 +2821,136 @@ def draw_bluetooth_panel(P):
     draw_placeholder_bluetooth(x0 + 36, y0 + HEADER_H // 2, P['accent'] if powered else P['text_muted'])
     cv.create_text(x0 + 64, y0 + HEADER_H // 2, text='Bluetooth', fill=P['text_title'],
                    font=('Sans', 20, 'bold'), anchor='w')
-    cv.create_text(x1 - 20, y0 + HEADER_H // 2, text=STR['bt_on'] if powered else STR['bt_off'],
+    cv.create_text(x1 - 92, y0 + HEADER_H // 2, text=STR['bt_on'] if powered else STR['bt_off'],
                    fill=P['text_name'] if powered else P['text_muted'], font=FOOTER_FONT, anchor='e')
+    _bt_power_btn = _draw_power_toggle(x1 - 48, y0 + HEADER_H // 2, powered,
+                                       '__power__' in _bt_pending, P)
     cv.create_line(x0 + 16, y0 + HEADER_H, x1 - 16, y0 + HEADER_H, fill=P['card_edge'], width=2)
+
+def draw_wifi_panel(P):
+    """Saved-networks list above the bottom bar (the Wi-Fi
+    counterpart of the Bluetooth panel): connected networks
+    are marked with a check; tapping a row toggles
+    connect/disconnect; the bottom button opens Steam's
+    Internet settings page to find/join new networks. Panel
+    height is capped; longer lists scroll."""
+    global _wifi_panel, _wifi_rows, _wifi_scroll, _wifi_content_h, _wifi_view_h, _wifi_thumb, _wifi_view, _wifi_vis, _wifi_nets, _wifi_button, _wifi_power_btn
+    _wifi_rows = []
+    _wifi_vis = set()
+    nets, radio = _wifi_state()
+    W = 620
+    HEADER_H = 48
+    ROW_H = BT_ROW_H
+    MAX_ROWS = 8
+    content_h = len(nets) * ROW_H
+    view_h = max(ROW_H, min(len(nets), MAX_ROWS) * ROW_H) if nets else ROW_H
+    _wifi_content_h, _wifi_view_h = content_h, view_h
+    _wifi_scroll = _clamp_scroll(_wifi_scroll, content_h, view_h)
+    BUTTON_H = 56
+    panel_h = HEADER_H + view_h + 12 + BUTTON_H + 12
+    x0 = (1280 - W) // 2
+    x1 = x0 + W
+    y1 = 800 - FOOTER_H - 16
+    y0 = y1 - panel_h
+    _wifi_panel = (x0, y0, x1, y1)
+    content_top = y0 + HEADER_H
+    content_bottom = content_top + view_h
+    cv.create_rectangle(x0, y0, x1, y1, fill=P['panel'], outline=P['panel_edge'], width=3)
+    if not nets:
+        cv.create_text(640, content_top + ROW_H // 2, text=STR['wifi_none'],
+                       fill=P['text_muted'], font=FOOTER_FONT, anchor='center')
+    for i, net in enumerate(nets):
+        name, connected = net['name'], net['conn']
+        dev, wap = net.get('dev'), net.get('wap')
+        ry0 = content_top + i * ROW_H - _wifi_scroll
+        cy = ry0 + ROW_H // 2
+        if ry0 >= content_top and ry0 + ROW_H <= content_bottom:
+            _wifi_rows.append((x0, ry0, x1, ry0 + ROW_H, name, connected, dev, wap))
+            _wifi_vis.add(i)
+        rtag = ('wificontent', 'wifrow%d' % i)
+        pending = _wifi_pending.get(name)
+        for iid in draw_placeholder_wifi(x0 + 36, cy,
+                                         P['accent'] if (connected and not pending) else P['text_muted']):
+            cv.addtag_withtag('wificontent', iid)
+            cv.addtag_withtag('wifrow%d' % i, iid)
+        fg = P['text_title'] if connected else P['text_name']
+        label = fit_text(name, W - 72 - 150, PANEL_FONT)
+        cv.create_text(x0 + 72, cy, text=label, fill=fg, font=PANEL_FONT, anchor='w', tag=rtag)
+        if pending:
+            cv.create_text(x1 - 20, cy,
+                           text=STR['bt_connecting' if pending == 'connect' else 'bt_disconnecting'],
+                           fill=P['text_muted'], font=FOOTER_FONT, anchor='e', tag=rtag)
+        elif connected:
+            off = 12 if content_h > view_h else 0  # keep clear of the scrollbar
+            cv.create_line([(x1 - 158 - off, cy), (x1 - 150 - off, cy + 7), (x1 - 136 - off, cy - 10)],
+                           fill=P['accent'], width=4, capstyle='projecting', joinstyle='round', tag=rtag)
+            cv.create_text(x1 - 128 - off, cy, text=STR['bt_connected'], fill=P['accent'],
+                           font=('Sans', 18, 'bold'), anchor='w', tag=rtag)
+        else:
+            cv.create_text(x1 - 20, cy, text=STR['wifi_saved'], fill=P['text_muted'],
+                           font=FOOTER_FONT, anchor='e', tag=rtag)
+    for i in range(len(nets)):
+        if i not in _wifi_vis:
+            cv.itemconfigure('wifrow%d' % i, state='hidden')
+    _wifi_view = (content_top, content_bottom)
+    _wifi_nets = list(nets)
+    if content_h > view_h:
+        _wifi_thumb = draw_scrollbar(x1 - 14, content_top + 4, x1 - 5, content_bottom - 4,
+                                     _wifi_scroll, content_h, view_h, P)
+    else:
+        _wifi_thumb = None
+    # "Find new networks" button: leaves the switcher and opens
+    # Steam's Internet settings page (scanning/joining there).
+    by0 = content_bottom + 12
+    _wifi_button = (x0 + 12, by0, x1 - 12, by0 + BUTTON_H)
+    cv.create_rectangle(_wifi_button[0], by0, _wifi_button[2], by0 + BUTTON_H,
+                        fill=_mix(P['accent'], P['panel'], 0.22), outline=P['accent'], width=2)
+    cv.create_text(640, by0 + BUTTON_H // 2,
+                   text=fit_text('+  ' + STR['wifi_new'], W - 64, PANEL_FONT),
+                   fill=P['text_title'], font=('Sans', 20, 'bold'), anchor='center')
+    cv.create_rectangle(x0, y0, x1, y1, outline=P['panel_edge'], width=3)
+    draw_placeholder_wifi(x0 + 36, y0 + HEADER_H // 2, P['accent'] if radio else P['text_muted'])
+    cv.create_text(x0 + 64, y0 + HEADER_H // 2, text='Wi-Fi', fill=P['text_title'],
+                   font=('Sans', 20, 'bold'), anchor='w')
+    cv.create_text(x1 - 92, y0 + HEADER_H // 2, text=STR['bt_on'] if radio else STR['bt_off'],
+                   fill=P['text_name'] if radio else P['text_muted'], font=FOOTER_FONT, anchor='e')
+    _wifi_power_btn = _draw_power_toggle(x1 - 48, y0 + HEADER_H // 2, radio,
+                                         '__radio__' in _wifi_pending, P)
+    cv.create_line(x0 + 16, y0 + HEADER_H, x1 - 16, y0 + HEADER_H, fill=P['card_edge'], width=2)
+
+def _refresh_wifi_vis():
+    """After a fast wifi-list scroll: show/hide changed rows
+    and rebuild _wifi_rows (BT counterpart _refresh_bt_vis)."""
+    global _wifi_vis, _wifi_rows
+    ct, cb = _wifi_view
+    vis = set()
+    rows = []
+    for i, net in enumerate(_wifi_nets):
+        top = ct + i * BT_ROW_H - _wifi_scroll
+        bottom = top + BT_ROW_H
+        if top < ct or bottom > cb:
+            continue
+        vis.add(i)
+        rows.append((_wifi_panel[0], top, _wifi_panel[2], bottom,
+                     net['name'], net['conn'], net.get('dev'), net.get('wap')))
+    for i in vis ^ _wifi_vis:
+        cv.itemconfigure('wifrow%d' % i,
+                         state='normal' if i in vis else 'hidden')
+    _wifi_vis = vis
+    _wifi_rows = rows
+
+def scroll_wifi_to(new_offset):
+    """Fast-path wifi-list scroll (see scroll_bt_to)."""
+    global _wifi_scroll
+    clamped = _clamp_scroll(new_offset, _wifi_content_h, _wifi_view_h)
+    delta = clamped - _wifi_scroll
+    if not delta:
+        return False
+    _wifi_scroll = clamped
+    cv.move('wificontent', 0, -delta)
+    _move_thumb(_wifi_thumb, clamped, _wifi_content_h, _wifi_view_h)
+    _refresh_wifi_vis()
+    return True
 
 def _footer_pill_pts(rx0, ry0, rx1, ry1):
     """Rounded-rect points following a footer widget's own
@@ -2596,12 +2999,14 @@ def draw_footer(P):
     # apart, glyph centered (see FOOTER_H comment).
     ph = _mix(P['text_muted'], P['panel'], 0.65)
     cursor = pct_left - (39 if status in ('Charging', 'Not charging', 'Full') else 23)
-    for name, draw_fn in (('wifi', draw_placeholder_wifi),):
-        x1 = cursor
-        x0 = x1 - 64
-        FOOTER_RECTS.append((x0, fy0, x1, panel_bottom, name))
-        draw_fn((x0 + x1) // 2, fy, ph)
-        cursor = x0 - 10
+    # Wi-Fi widget: lit while the radio is on (dark when off);
+    # its touch target toggles the saved-networks panel.
+    _wnets, _wifi_on = _wifi_state()
+    x1 = cursor
+    x0 = x1 - 64
+    FOOTER_RECTS.append((x0, fy0, x1, panel_bottom, 'wifi'))
+    draw_placeholder_wifi((x0 + x1) // 2, fy, P['text_name'] if _wifi_on else ph)
+    cursor = x0 - 10
     # Bluetooth widget: lit while the adapter is powered (the
     # paired-device list itself is fetched when its panel opens).
     _devs, _bt_powered = _bt_state()
@@ -2650,7 +3055,7 @@ def draw_footer(P):
     # Outline while a widget's panel is open (volume/Bluetooth
     # icon stays outlined until its panel closes), plus the
     # filled press feedback on top while a finger is down.
-    active = 'volume' if volume_open else ('bluetooth' if bt_open else None)
+    active = 'volume' if volume_open else ('bluetooth' if bt_open else ('wifi' if wifi_open else None))
     if active and active != _footer_pressed:
         for (rx0, ry0, rx1, ry1, rname) in FOOTER_RECTS:
             if rname == active:
@@ -2692,6 +3097,8 @@ def draw(sess):
             draw_volume_slider(P)
         if bt_open:
             draw_bluetooth_panel(P)
+        if wifi_open:
+            draw_wifi_panel(P)
         root.update_idletasks()
         return
     if LAYOUT != 'thumbs':
@@ -2748,6 +3155,8 @@ def draw(sess):
             draw_volume_slider(P)
         if bt_open:
             draw_bluetooth_panel(P)
+        if wifi_open:
+            draw_wifi_panel(P)
         root.update_idletasks()
         return
     n = len(sess.apps)
@@ -2822,10 +3231,12 @@ def draw(sess):
         draw_volume_slider(P)
     if bt_open:
         draw_bluetooth_panel(P)
+    if wifi_open:
+        draw_wifi_panel(P)
     root.update_idletasks()
 
 def end_session(commit):
-    global session, volume_open, _vol_drag, bt_open, _footer_pressed, _press_info, _vol_popup_group, _vol_scroll, _vol_drag_app
+    global session, volume_open, _vol_drag, bt_open, _footer_pressed, _press_info, _vol_popup_group, _vol_scroll, _vol_drag_app, wifi_open, _wifi_scroll
     if session is None:
         return
     volume_open = False
@@ -2836,6 +3247,8 @@ def end_session(commit):
     _vol_popup_group = None
     _vol_scroll = 0
     _vol_drag_app = None
+    wifi_open = False
+    _wifi_scroll = 0
     flush_volume()
     unsuppress_volume_overlay()
     chosen = session.commit() if commit else (session.cancel() or None)
@@ -2843,7 +3256,7 @@ def end_session(commit):
     mru_push(chosen) if chosen else None
 
 def on_canvas_click(event):
-    global session, volume_open, _vol_drag, _vol_last_pct, bt_open, _footer_pressed, _pointer_down, _press_info, _vol_popup_group, _vol_scroll, _vol_drag_app, _app_streams, _apps_snapshot, _app_last_send, _app_last_pct
+    global session, volume_open, _vol_drag, _vol_last_pct, bt_open, _footer_pressed, _pointer_down, _press_info, _vol_popup_group, _vol_scroll, _vol_drag_app, _app_streams, _apps_snapshot, _app_last_send, _app_last_pct, wifi_open
     if session is None:
         return
     _pointer_down = True
@@ -2927,6 +3340,11 @@ def on_canvas_click(event):
     if bt_open and _bt_panel:
         px0, py0, px1, py1 = _bt_panel
         if px0 <= event.x <= px1 and py0 <= event.y <= py1:
+            if _bt_power_btn and _bt_power_btn[0] <= event.x <= _bt_power_btn[2] \
+                    and _bt_power_btn[1] <= event.y <= _bt_power_btn[3]:
+                toggle_bluetooth_power()
+                draw(session)  # show pending toggle dimmed
+                return
             if _bt_button and _bt_button[0] <= event.x <= _bt_button[2] \
                     and _bt_button[1] <= event.y <= _bt_button[3]:
                 log('touch bluetooth new-device button -> Steam Bluetooth settings')
@@ -2951,6 +3369,36 @@ def on_canvas_click(event):
             else:
                 log('touch bluetooth panel tap (header/body)')
             return
+    if wifi_open and _wifi_panel:
+        px0, py0, px1, py1 = _wifi_panel
+        if px0 <= event.x <= px1 and py0 <= event.y <= py1:
+            if _wifi_power_btn and _wifi_power_btn[0] <= event.x <= _wifi_power_btn[2] \
+                    and _wifi_power_btn[1] <= event.y <= _wifi_power_btn[3]:
+                toggle_wifi_power()
+                draw(session)  # show pending toggle dimmed
+                return
+            if _wifi_button and _wifi_button[0] <= event.x <= _wifi_button[2] \
+                    and _wifi_button[1] <= event.y <= _wifi_button[3]:
+                log('touch wifi find-networks button -> Steam Internet settings')
+                open_steam_wifi()
+                return
+            scrollable = _wifi_content_h > _wifi_view_h
+            tap = None
+            for (rx0, ry0, rx1, ry1, wname, connected, dev, wap) in _wifi_rows:
+                if rx0 <= event.x <= rx1 and ry0 <= event.y <= ry1:
+                    tap = (wname, connected, dev, wap)
+                    break
+            if scrollable:
+                _press_info = {'target': 'wifi', 'tap': tap,
+                               'start_y': event.y, 'last_y': event.y,
+                               'moved': False}
+                return
+            if tap:
+                toggle_wifi_network(*tap)
+                draw(session)  # show Connecting…/Disconnecting… now
+            else:
+                log('touch wifi panel tap (header/body)')
+            return
     if FOOTER and event.y >= 800 - FOOTER_H:
         # The bottom bar is its own touch zone: taps on widgets
         # there are consumed, never a cancel/commit of the
@@ -2968,6 +3416,7 @@ def on_canvas_click(event):
                 flush_volume()
             else:
                 bt_open = False
+                wifi_open = False
                 refresh_volume(force=True)
                 try:
                     _app_streams = _fetch_app_streams()
@@ -2988,9 +3437,24 @@ def on_canvas_click(event):
                     _vol_popup_group = None
                     _vol_scroll = 0
                     flush_volume()
+                wifi_open = False
                 _bt_state(force=True)
                 bt_open = True
             log('touch footer tap: bluetooth panel ->', bt_open)
+            draw(session)
+        elif name == 'wifi':
+            if wifi_open:
+                wifi_open = False
+            else:
+                if volume_open:
+                    volume_open = False
+                    _vol_popup_group = None
+                    _vol_scroll = 0
+                    flush_volume()
+                bt_open = False
+                _wifi_state(force=True)
+                wifi_open = True
+            log('touch footer tap: wifi panel ->', wifi_open)
             draw(session)
         else:
             log('touch footer tap:', name)
@@ -3026,7 +3490,7 @@ def on_canvas_click(event):
         end_session(commit=False)
 
 def on_canvas_motion(event):
-    global _bt_scroll, _vol_scroll
+    global _bt_scroll, _vol_scroll, _wifi_scroll
     if session is None:
         return
     if _vol_drag:
@@ -3066,6 +3530,8 @@ def on_canvas_motion(event):
                 try:
                     if _press_info['target'] == 'bt':
                         scroll_bt_to(_bt_scroll - dy)
+                    elif _press_info['target'] == 'wifi':
+                        scroll_wifi_to(_wifi_scroll - dy)
                     elif _press_info['target'] == 'vol':
                         scroll_vol_to(_vol_scroll - dy)
                     else:
@@ -3074,6 +3540,8 @@ def on_canvas_motion(event):
                     log('fast scroll failed, redrawing:', e)
                     if _press_info['target'] == 'bt':
                         _bt_scroll = _clamp_scroll(_bt_scroll - dy, _bt_content_h, _bt_view_h)
+                    elif _press_info['target'] == 'wifi':
+                        _wifi_scroll = _clamp_scroll(_wifi_scroll - dy, _wifi_content_h, _wifi_view_h)
                     elif _press_info['target'] == 'vol':
                         _vol_scroll = _clamp_scroll(_vol_scroll - dy, _vol_content_h, _vol_view_h)
                     else:
@@ -3090,7 +3558,7 @@ def on_canvas_cursor_motion(event):
         _set_cursor_shown(True)
 
 def on_canvas_wheel(event):
-    global _bt_scroll, _vol_scroll
+    global _bt_scroll, _vol_scroll, _wifi_scroll
     if session is None:
         return
     log('wheel num=%s at %d,%d bt_open=%s volume_open=%s' % (event.num, event.x, event.y, bt_open, volume_open))
@@ -3104,6 +3572,17 @@ def on_canvas_wheel(event):
                 log('bt fast scroll failed, redrawing:', e)
                 _bt_scroll = _clamp_scroll(_bt_scroll + direction * BT_ROW_H,
                                            _bt_content_h, _bt_view_h)
+                draw(session)
+        return
+    if wifi_open and _wifi_panel and _wifi_panel[0] <= event.x <= _wifi_panel[2] \
+            and _wifi_panel[1] <= event.y <= _wifi_panel[3]:
+        if _wifi_content_h > _wifi_view_h:
+            try:
+                scroll_wifi_to(_wifi_scroll + direction * BT_ROW_H)
+            except Exception as e:
+                log('wifi fast scroll failed, redrawing:', e)
+                _wifi_scroll = _clamp_scroll(_wifi_scroll + direction * BT_ROW_H,
+                                             _wifi_content_h, _wifi_view_h)
                 draw(session)
         return
     if volume_open:
@@ -3172,6 +3651,8 @@ def on_canvas_release(event):
             try:
                 if info['target'] == 'bt':
                     scroll_bt_to(_snap_scroll(_bt_scroll, BT_ROW_H, _bt_content_h, _bt_view_h))
+                elif info['target'] == 'wifi':
+                    scroll_wifi_to(_snap_scroll(_wifi_scroll, BT_ROW_H, _wifi_content_h, _wifi_view_h))
                 elif info['target'] == 'vol':
                     scroll_vol_to(_snap_scroll(_vol_scroll, VOL_ROW_H, _vol_content_h, _vol_view_h))
                 else:
@@ -3185,6 +3666,9 @@ def on_canvas_release(event):
             # Clean tap on a scrollable panel: act now.
             if info['target'] == 'bt':
                 toggle_bluetooth_device(*info['tap'])
+                draw(session)  # show Connecting…/Disconnecting… now
+            elif info['target'] == 'wifi':
+                toggle_wifi_network(*info['tap'])
                 draw(session)  # show Connecting…/Disconnecting… now
             else:
                 idx = info['tap'][1]
@@ -3206,7 +3690,7 @@ cv.bind('<Button-4>', on_canvas_wheel)
 cv.bind('<Button-5>', on_canvas_wheel)
 
 def poll_events():
-    global session, alt_down, shift_down, meta_down_at, meta_other, _footer_stamp, volume_open, _focus_stolen, bt_open, _vol_popup_group, _vol_scroll
+    global session, alt_down, shift_down, meta_down_at, meta_other, _footer_stamp, volume_open, _focus_stolen, bt_open, _vol_popup_group, _vol_scroll, wifi_open
     try:
         while True:
             devname, name, val = ev_queue.get_nowait()
@@ -3308,6 +3792,10 @@ def poll_events():
                     bt_open = False
                     draw(session)
                     continue
+                if wifi_open and name in ('ESC', 'ENTER'):
+                    wifi_open = False
+                    draw(session)
+                    continue
                 if name == 'TAB':
                     step = -1 if shift_down else 1
                     session.sel = (session.sel + step) % len(session.apps)
@@ -3342,6 +3830,8 @@ def poll_events():
     # panel state on the main thread (workers never touch Tk).
     if _drain_bt_done() and session is not None and bt_open:
         draw(session)
+    if _drain_wifi() and session is not None and wifi_open:
+        draw(session)
     # Per-app volume poll (2s thread): redraw only on change.
     if _drain_apps() and session is not None and volume_open:
         draw(session)
@@ -3375,6 +3865,7 @@ threading.Thread(target=mru_thread, daemon=True).start()
 # Prime the SteamUI audio-store lookup in the background so the
 # first switcher session does not pay the webpack scan latency.
 threading.Thread(target=_ensure_audio_store, daemon=True).start()
+threading.Thread(target=_prime_net_store, daemon=True).start()
 mru_push(focused_app())
 log('daemon ready. FOCUSABLE_APPS =', focusable_apps())
 root.after(25, poll_events)
