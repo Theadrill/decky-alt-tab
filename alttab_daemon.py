@@ -1367,6 +1367,9 @@ FOOTER_FONT = tkfont.Font(family='Sans', size=21)
 PANEL_FONT = tkfont.Font(family='Sans', size=20)
 PANEL_BOLD_FONT = tkfont.Font(family='Sans', size=20, weight='bold')
 VOL_NAME_FONT = tkfont.Font(family='Sans', size=18)
+VOL_ROW_H = 68  # per-app row height (+21% over 56: easier finger grabs)
+VOL_THUMB_R = 18  # slider thumb radius (36px diameter for touch)
+VOL_TRACK_H = 16
 ROW_RECTS = []
 FOOTER_RECTS = []  # (x0, y0, x1, y1, widget name) touch targets in the bottom bar
 
@@ -2229,7 +2232,7 @@ def draw_volume_slider(P):
     refresh_volume()
     _ensure_apps_poll()
     W = 680
-    ROW_H = 56
+    ROW_H = VOL_ROW_H
     MAX_VIEW_ROWS = 5
     x0 = (1280 - W) // 2
     x1 = x0 + W
@@ -2346,16 +2349,16 @@ def _draw_vol_row(P, i, y_top, x0, x1, kind, key, label, vol, muted, expandable)
     are tagged for fast scrolling; hit rects are registered
     only when the row is fully visible."""
     global _vol_vis
-    ROW_H = 56
+    ROW_H = VOL_ROW_H
     cy = y_top + ROW_H // 2
     rtag = ('volcontent', 'volrow%d' % i)
     full = y_top >= _vol_view[0] and y_top + ROW_H <= _vol_view[1]
     if full:
         _vol_vis.add(i)
         _vol_rows.append((x0 + 8, y_top, x1 - 8, y_top + ROW_H, kind, key))
-        _vol_mutes[(kind, key)] = (x0 + 8, y_top + 4, x0 + 64, y_top + 52)
+        _vol_mutes[(kind, key)] = (x0 + 8, y_top + 8, x0 + 64, y_top + 60)
         if expandable:
-            _vol_expands[key] = (x0 + 70, y_top + 4, x0 + 114, y_top + 52)
+            _vol_expands[key] = (x0 + 70, y_top + 8, x0 + 114, y_top + 60)
     icon_ids = draw_placeholder_volume(x0 + 36, cy, P['text_muted'] if muted else P['text_name'],
                                        muted, int(round(vol * 100)))
     for iid in icon_ids:
@@ -2369,7 +2372,7 @@ def _draw_vol_row(P, i, y_top, x0, x1, kind, key, label, vol, muted, expandable)
     # air before the percent label (its thumb used to cover
     # the "1" of 100%).
     name_x = x0 + 122 if expandable else x0 + 80
-    tx0, tx1, th, r = x0 + 272, x1 - 116, 12, 13
+    tx0, tx1, th, r = x0 + 272, x1 - 116, VOL_TRACK_H, VOL_THUMB_R
     if full:
         _vol_tracks[(kind, key)] = (tx0, tx1, cy)
     cv.create_text(name_x, cy, text=fit_text(label, tx0 - name_x - 10, VOL_NAME_FONT),
@@ -2396,16 +2399,16 @@ def _refresh_vol_vis():
     vis = set()
     rows, tracks, mutes, expands = [], {}, {}, {}
     for i, (kind, key, label, vol, muted, expandable) in enumerate(_vol_row_defs):
-        y_top = ct + i * 56 - _vol_scroll
-        if y_top < ct or y_top + 56 > cb:
+        y_top = ct + i * VOL_ROW_H - _vol_scroll
+        if y_top < ct or y_top + VOL_ROW_H > cb:
             continue
         vis.add(i)
-        cy = y_top + 28
-        rows.append((x0 + 8, y_top, x1 - 8, y_top + 56, kind, key))
+        cy = y_top + VOL_ROW_H // 2
+        rows.append((x0 + 8, y_top, x1 - 8, y_top + VOL_ROW_H, kind, key))
         tracks[(kind, key)] = (x0 + 272, x1 - 116, cy)
-        mutes[(kind, key)] = (x0 + 8, y_top + 4, x0 + 64, y_top + 52)
+        mutes[(kind, key)] = (x0 + 8, y_top + 8, x0 + 64, y_top + 60)
         if expandable:
-            expands[key] = (x0 + 70, y_top + 4, x0 + 114, y_top + 52)
+            expands[key] = (x0 + 70, y_top + 8, x0 + 114, y_top + 60)
     for i in vis ^ _vol_vis:
         cv.itemconfigure('volrow%d' % i, state='normal' if i in vis else 'hidden')
     _vol_vis, _vol_rows, _vol_tracks, _vol_mutes, _vol_expands = vis, rows, tracks, mutes, expands
@@ -2442,7 +2445,7 @@ def _update_app_slider_fast(kind, key):
         vol = s['vol']
     fill_id, thumb_id, pct_id = items
     tx0, tx1, cy = track
-    th, r = 12, 13
+    th, r = VOL_TRACK_H, VOL_THUMB_R
     fx = tx0 + round((tx1 - tx0) * vol)
     cv.coords(fill_id, tx0, cy - th // 2, fx, cy + th // 2)
     cv.moveto(thumb_id, fx - r, cy - r)
@@ -2870,7 +2873,7 @@ def on_canvas_click(event):
                     draw(session)
                     return
             for (kind, key), (tx0, tx1, tcy) in list(_vol_tracks.items()):
-                if tx0 - 8 <= event.x <= tx1 + 8 and tcy - 28 <= event.y <= tcy + 28:
+                if tx0 - 8 <= event.x <= tx1 + 8 and tcy - VOL_ROW_H // 2 <= event.y <= tcy + VOL_ROW_H // 2:
                     _vol_drag_app = (kind, key)
                     _app_last_send = 0.0
                     _app_last_pct = None
@@ -3094,10 +3097,10 @@ def on_canvas_wheel(event):
         if _slider_panel and _slider_panel[0] <= event.x <= _slider_panel[2] \
                 and _vol_view[0] <= event.y <= _vol_view[1] and _vol_content_h > _vol_view_h:
             try:
-                scroll_vol_to(_vol_scroll + direction * 56)
+                scroll_vol_to(_vol_scroll + direction * VOL_ROW_H)
             except Exception as e:
                 log('vol fast scroll failed, redrawing:', e)
-                _vol_scroll = _clamp_scroll(_vol_scroll + direction * 56,
+                _vol_scroll = _clamp_scroll(_vol_scroll + direction * VOL_ROW_H,
                                             _vol_content_h, _vol_view_h)
                 draw(session)
         return
@@ -3157,7 +3160,7 @@ def on_canvas_release(event):
                 if info['target'] == 'bt':
                     scroll_bt_to(_snap_scroll(_bt_scroll, BT_ROW_H, _bt_content_h, _bt_view_h))
                 elif info['target'] == 'vol':
-                    scroll_vol_to(_snap_scroll(_vol_scroll, 56, _vol_content_h, _vol_view_h))
+                    scroll_vol_to(_snap_scroll(_vol_scroll, VOL_ROW_H, _vol_content_h, _vol_view_h))
                 else:
                     g = _switcher_geom(session)
                     scroll_main_to(_snap_scroll(session.scroll, g['step'],
