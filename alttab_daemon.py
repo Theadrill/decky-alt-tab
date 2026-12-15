@@ -73,6 +73,7 @@ STR = {
            'bt_connected': 'Connected', 'bt_paired': 'Paired',
            'bt_connecting': 'Connecting…', 'bt_disconnecting': 'Disconnecting…',
            'bt_new_device': 'Connect new device',
+           'vol_no_apps': '(no apps playing)', 'vol_back': 'Back',
            'bt_none': '(no paired devices)', 'bt_on': 'On', 'bt_off': 'Off',
            'bt_more': '+%d more',
            'wd': ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'],
@@ -84,6 +85,7 @@ STR = {
            'bt_connected': 'Conectado', 'bt_paired': 'Pareado',
            'bt_connecting': 'Conectando…', 'bt_disconnecting': 'Desconectando…',
            'bt_new_device': 'Conectar novo dispositivo',
+           'vol_no_apps': '(nenhum app tocando)', 'vol_back': 'Voltar',
            'bt_none': '(nenhum dispositivo pareado)', 'bt_on': 'Ligado', 'bt_off': 'Desligado',
            'bt_more': '+%d mais',
            'wd': ['seg', 'ter', 'qua', 'qui', 'sex', 'sáb', 'dom'],
@@ -1214,7 +1216,7 @@ def focusable_apps():
 # ---------------- session state ----------------
 class Session:
     def __init__(self, sticky, via_touch=False):
-        global volume_open, _vol_drag, _vol_pending, bt_open, _footer_pressed, _bt_scroll, _press_info
+        global volume_open, _vol_drag, _vol_pending, bt_open, _footer_pressed, _bt_scroll, _press_info, _vol_popup_group, _vol_scroll, _vol_drag_app
         volume_open = False
         _vol_drag = False
         _vol_pending = False
@@ -1222,6 +1224,9 @@ class Session:
         _footer_pressed = None
         _bt_scroll = 0
         _press_info = None
+        _vol_popup_group = None
+        _vol_scroll = 0
+        _vol_drag_app = None
         _set_cursor_shown(False)
         suppress_volume_overlay()
         self.sticky = sticky
@@ -1329,12 +1334,39 @@ _slider_thumb = None
 _slider_label = None
 _slider_geom = None  # (tx0, tx1, cy, th, r)
 _slider_label_colors = (None, None)  # (normal, muted)
+# --- per-app volume (Steam Audio API apps = PipeWire streams) ---
+_app_streams = []  # [{id, app, name, vol}] from _fetch_app_streams()
+_apps_snapshot = None  # tuple compared against poll results
+_apps_queue = queue.Queue()  # (streams, snapshot) worker -> main
+_apps_poll_thread = None
+_vol_popup_group = None  # group key whose streams are expanded, or None
+_vol_drag_app = None  # (kind, key) being dragged, kind 'group'|'stream'
+_vol_scroll = 0
+_vol_content_h = 0
+_vol_view_h = 0
+_vol_thumb = None
+_vol_view = (0, 0)  # (content_top, content_bottom) of the app list
+_vol_vis = set()
+_vol_row_defs = []  # [(kind, key, label, vol, muted, expandable)]
+_vol_rows = []  # hit rects rebuilt by _refresh_vol_vis
+_vol_tracks = {}  # (kind,key) -> (tx0, tx1, cy)
+_vol_row_items = {}  # (kind,key) -> (fill_id, thumb_id, label_id)
+_vol_mutes = {}  # (kind,key) -> rect
+_vol_expands = {}  # group key -> rect
+_vol_back = None  # popup header back-button rect
+_vol_close = None  # popup header X rect
+_vol_menu_w = 680
+_app_last_send = 0.0
+_app_last_pct = None
+_app_mute_memory = {}  # (kind,key) -> last non-zero fraction
 
 NAME_FONT = tkfont.Font(family='Sans', size=22)
 NAME_FONT16 = tkfont.Font(family='Sans', size=16)
 TITLE_FONT = tkfont.Font(family='Sans', size=22, weight='bold')
 FOOTER_FONT = tkfont.Font(family='Sans', size=21)
 PANEL_FONT = tkfont.Font(family='Sans', size=20)
+PANEL_BOLD_FONT = tkfont.Font(family='Sans', size=20, weight='bold')
+VOL_NAME_FONT = tkfont.Font(family='Sans', size=18)
 ROW_RECTS = []
 FOOTER_RECTS = []  # (x0, y0, x1, y1, widget name) touch targets in the bottom bar
 
@@ -1816,6 +1848,213 @@ def flush_volume():
         log('volume applied ->', volume_pct, '% muted=', volume_muted)
     _vol_pending = False
 
+# --- per-app volume -------------------------------------------------
+# Steam's own Audio service exposes per-stream volume (the same
+# backend its mixer uses): GetApps() -> [{id, strName, flVolume,
+# unPID}] where id is the PipeWire sink-input id, and
+# SetAppVolume(id, fraction) sets it (2 args — the device
+# channel enum does not apply here). Steam persists the level
+# per app identity across stream restarts, so nothing needs to
+# be remembered on our side. Names are enriched with pactl
+# properties (application.name groups e.g. all Chrome tabs,
+# whose processes differ) when available.
+
+def _apps_snapshot_of(streams):
+    return tuple(sorted((s['id'], s['app'], s['name'], round(s['vol'], 2))
+                        for s in streams))
+
+def _pactl_stream_props():
+    """{sink_input_id: {property: value}} from pactl (best
+    effort enrichment; {} when unavailable)."""
+    props = {}
+    try:
+        out = subprocess.run(['pactl', 'list', 'sink-inputs'],
+                             capture_output=True, text=True, timeout=5,
+                             env=_audio_env()).stdout
+    except Exception:
+        return props
+    cur = None
+    in_props = False
+    for line in out.splitlines():
+        m = re.match(r'Sink Input #(\d+)', line)
+        if m:
+            cur = int(m.group(1))
+            props[cur] = {}
+            in_props = False
+            continue
+        if cur is None:
+            continue
+        if line.strip() == 'Properties:':
+            in_props = True
+            continue
+        if in_props:
+            mm = re.match(r'\s*([\w.-]+)\s*=\s*"(.*)"\s*$', line)
+            if mm:
+                props[cur][mm.group(1)] = mm.group(2)
+    return props
+
+def _fetch_app_streams():
+    """Current audio streams with per-stream volumes:
+    [{id, app, name, vol}]. app = application.name (grouping
+    label), name = media.name (stream label)."""
+    raw = _cdp_evaluate(
+        "(()=>{const A=window.SteamClient.System.Audio; return A.GetApps();})()",
+        timeout=6)
+    rg = raw.get('rgApps', []) if isinstance(raw, dict) else []
+    pactl = _pactl_stream_props()
+    streams = []
+    for a in rg:
+        try:
+            sid = int(a.get('id'))
+            vol = float(a.get('flVolume', 1))
+        except Exception:
+            continue
+        p = pactl.get(sid, {})
+        streams.append({
+            'id': sid,
+            'app': p.get('application.name') or str(a.get('strName') or sid),
+            'name': p.get('media.name') or str(a.get('strName') or sid),
+            'vol': max(0.0, min(1.0, vol)),
+        })
+    return streams
+
+def _app_groups(streams=None):
+    """Group streams by app (application.name): ordered list of
+    {key, app, streams, vol} where vol is the streams' average
+    (display value; dragging sets every stream in the group)."""
+    if streams is None:
+        streams = _app_streams
+    groups = []
+    by_key = {}
+    for s in streams:
+        key = s['app'].lower()
+        g = by_key.get(key)
+        if g is None:
+            g = {'key': key, 'app': s['app'], 'streams': [], 'vol': 0.0}
+            by_key[key] = g
+            groups.append(g)
+        g['streams'].append(s)
+    for g in groups:
+        g['vol'] = sum(s['vol'] for s in g['streams']) / len(g['streams'])
+    return groups
+
+def _group_of(key):
+    for g in _app_groups():
+        if g['key'] == key:
+            return g
+    return None
+
+def _send_app_volume(sid, frac):
+    frac = max(0.0, min(1.0, float(frac)))
+    expr = ("(()=>{const A=window.SteamClient.System.Audio;"
+            "A.SetAppVolume(%d,%.4f); return 'sent';})()" % (int(sid), frac))
+    try:
+        _cdp_evaluate(expr, timeout=3)
+    except Exception as e:
+        log('SetAppVolume failed:', e)
+
+def _apply_target_volume(kind, key, frac, send=True):
+    """Set volume for a group (all its streams) or one stream.
+    Updates local state + poll baseline so the 2s poll does
+    not fight our own change with a redraw."""
+    global _apps_snapshot
+    frac = max(0.0, min(1.0, float(frac)))
+    if kind == 'group':
+        g = _group_of(key)
+        targets = list(g['streams']) if g else []
+    else:
+        targets = [s for s in _app_streams if s['id'] == key]
+    for s in targets:
+        s['vol'] = frac
+        if send:
+            _send_app_volume(s['id'], frac)
+    if frac > 0:
+        _app_mute_memory[(kind, key)] = frac
+    _apps_snapshot = _apps_snapshot_of(_app_streams)
+
+def _toggle_app_mute(kind, key):
+    """Group/stream mute: remember last non-zero level, drop to
+    0; tap again restores it (the Steam API has no mute)."""
+    if kind == 'group':
+        g = _group_of(key)
+        if g is None:
+            return
+        cur = g['vol']
+    else:
+        s = next((s for s in _app_streams if s['id'] == key), None)
+        if s is None:
+            return
+        cur = s['vol']
+    if cur > 0:
+        _app_mute_memory[(kind, key)] = cur
+        target = 0.0
+    else:
+        target = _app_mute_memory.get((kind, key), 1.0)
+    _apply_target_volume(kind, key, target)
+    log('app volume %s %s -> %.0f%%' % (kind, key, target * 100))
+
+def _app_drag_apply(kind, key, frac):
+    """Live-drag send for an app slider, throttled like the
+    master slider (~80ms); local state always follows the
+    finger, the final value is force-sent on release."""
+    global _app_last_send, _app_last_pct, _apps_snapshot
+    frac = max(0.0, min(1.0, float(frac)))
+    _apply_target_volume(kind, key, frac, send=False)
+    now = time.time()
+    if frac == _app_last_pct or (now - _app_last_send < 0.08 and _app_last_pct is not None):
+        return
+    _app_last_send = now
+    _app_last_pct = frac
+    if kind == 'group':
+        g = _group_of(key)
+        targets = list(g['streams']) if g else []
+    else:
+        targets = [s for s in _app_streams if s['id'] == key]
+    for s in targets:
+        _send_app_volume(s['id'], frac)
+    _apps_snapshot = _apps_snapshot_of(_app_streams)
+
+def _apps_poll_worker():
+    """While the volume panel is open: refetch the stream list
+    every 2s OFF the UI thread and hand snapshots to the main
+    thread, which redraws only on an actual change (streams
+    appearing/disappearing, external volume changes)."""
+    while volume_open:
+        try:
+            streams = _fetch_app_streams()
+            _apps_queue.put((streams, _apps_snapshot_of(streams)))
+        except Exception:
+            pass
+        for _ in range(20):
+            if not volume_open:
+                return
+            time.sleep(0.1)
+
+def _ensure_apps_poll():
+    global _apps_poll_thread
+    if _apps_poll_thread is not None and _apps_poll_thread.is_alive():
+        return
+    _apps_poll_thread = threading.Thread(target=_apps_poll_worker, daemon=True)
+    _apps_poll_thread.start()
+
+def _drain_apps():
+    """Main-thread: apply poll snapshots that differ from what
+    is on screen. Returns True when a redraw is warranted."""
+    global _app_streams, _apps_snapshot, _vol_popup_group
+    changed = False
+    while True:
+        try:
+            streams, snap = _apps_queue.get_nowait()
+        except queue.Empty:
+            break
+        if snap != _apps_snapshot:
+            _app_streams = streams
+            _apps_snapshot = snap
+            if _vol_popup_group is not None and _group_of(_vol_popup_group) is None:
+                _vol_popup_group = None
+            changed = True
+    return changed
+
 def read_bluetooth():
     """(paired devices, adapter powered) via bluetoothctl.
     Devices are (name, address, connected) tuples."""
@@ -1957,42 +2196,110 @@ def draw_placeholder_bluetooth(cx, fy, color):
 def draw_placeholder_volume(cx, fy, color, muted=False, pct=None):
     """Speaker icon reflecting the real volume state: X when
     muted, no waves at 0, one wave below 50%, two waves above
-    (two waves when the state is unknown/placeholder)."""
-    cv.create_polygon([(cx - 18, fy - 5), (cx - 10, fy - 5), (cx - 1, fy - 14),
-                       (cx - 1, fy + 14), (cx - 10, fy + 5), (cx - 18, fy + 5)],
-                      fill=color, outline='')
+    (two waves when the state is unknown/placeholder).
+    Returns the created item ids (for tagging by callers)."""
+    ids = [cv.create_polygon([(cx - 18, fy - 5), (cx - 10, fy - 5), (cx - 1, fy - 14),
+                              (cx - 1, fy + 14), (cx - 10, fy + 5), (cx - 18, fy + 5)],
+                             fill=color, outline='')]
     if muted:
-        cv.create_line([(cx + 4, fy - 6), (cx + 13, fy + 6)], fill=color, width=3)
-        cv.create_line([(cx + 4, fy + 6), (cx + 13, fy - 6)], fill=color, width=3)
-        return
+        ids.append(cv.create_line([(cx + 4, fy - 6), (cx + 13, fy + 6)], fill=color, width=3))
+        ids.append(cv.create_line([(cx + 4, fy + 6), (cx + 13, fy - 6)], fill=color, width=3))
+        return ids
     waves = (9, 16) if (pct is None or pct >= 50) else ((9,) if pct > 0 else ())
     for r in waves:
         pts = []
         for deg in range(-50, 51, 10):
             a = math.radians(deg)
             pts += [cx + 2 + r * math.cos(a), fy + r * math.sin(a)]
-        cv.create_line(pts, fill=color, width=3)
+        ids.append(cv.create_line(pts, fill=color, width=3))
+    return ids
 
 def draw_volume_slider(P):
-    """Volume slider overlay just above the bottom bar: mute
-    button (speaker icon), then - / + step buttons flanking the
-    draggable track, percent at the right. All targets are
+    """Volume overlay just above the bottom bar (anchored at the
+    bar, growing upward): per-app volume list on top — apps
+    grouped by application.name, each row a mute button, expand
+    arrow (multi-stream apps), slider and percent; tapping the
+    arrow swaps the list for that app's individual streams
+    (popup with back/X in its header) — and the master slider
+    at the bottom (mute, -/+ steppers, draggable track). The
+    app list height is capped and scrolls. All targets are
     touch-sized (56px)."""
     global _slider_panel, _slider_mute, _slider_minus, _slider_plus, _slider_track, _slider_fill, _slider_thumb, _slider_label, _slider_geom, _slider_label_colors
+    global _vol_popup_group, _vol_scroll, _vol_content_h, _vol_view_h, _vol_thumb, _vol_view, _vol_vis, _vol_row_defs, _vol_rows, _vol_tracks, _vol_row_items, _vol_mutes, _vol_expands, _vol_back, _vol_close
     refresh_volume()
-    W, H = 680, 72
+    _ensure_apps_poll()
+    W = 680
+    ROW_H = 56
+    MAX_VIEW_ROWS = 5
     x0 = (1280 - W) // 2
-    y1 = 800 - FOOTER_H - 16
-    y0 = y1 - H
     x1 = x0 + W
-    cy = (y0 + y1) // 2
+    y1 = 800 - FOOTER_H - 16
+    # Current view: grouped apps, or one app's streams (popup).
+    groups = _app_groups()
+    if _vol_popup_group is not None:
+        g = _group_of(_vol_popup_group)
+        if g is None:
+            _vol_popup_group = None
+        else:
+            defs = [('stream', s['id'], s['name'], s['vol'], s['vol'] <= 0.001, False)
+                    for s in g['streams']]
+    if _vol_popup_group is None:
+        defs = [('group', g['key'], g['app'], g['vol'], g['vol'] <= 0.001, len(g['streams']) > 1)
+                for g in groups]
+    _vol_row_defs = defs
+    popup = _vol_popup_group is not None
+    header_h = 48 if popup else 0
+    content_h = max(1, len(defs)) * ROW_H
+    view_h = min(content_h, MAX_VIEW_ROWS * ROW_H) if defs else ROW_H
+    _vol_content_h, _vol_view_h = content_h, view_h
+    _vol_scroll = _clamp_scroll(_vol_scroll, content_h, view_h)
+    master_h = 72
+    panel_h = 12 + header_h + view_h + 12 + master_h
+    y0 = y1 - panel_h
     _slider_panel = (x0, y0, x1, y1)
+    content_top = y0 + 12 + header_h
+    content_bottom = content_top + view_h
+    _vol_view = (content_top, content_bottom)
     cv.create_rectangle(x0, y0, x1, y1, fill=P['panel'], outline=P['panel_edge'], width=3)
-    _slider_mute = (x0 + 8, y0 + 8, x0 + 64, y1 - 8)
+    _vol_back = _vol_close = None
+    if popup:
+        g = _group_of(_vol_popup_group)
+        _vol_back = (x0 + 8, y0 + 8, x0 + 56, y0 + 40)
+        cv.create_line([(x0 + 34, y0 + 14), (x0 + 20, y0 + 24), (x0 + 34, y0 + 34)],
+                       fill=P['text_title'], width=4, capstyle='projecting', joinstyle='round')
+        cv.create_text(x0 + 72, y0 + 24, text=fit_text(g['app'], W - 160, PANEL_BOLD_FONT),
+                       fill=P['text_title'], font=PANEL_BOLD_FONT, anchor='w')
+        _vol_close = (x1 - 56, y0 + 8, x1 - 8, y0 + 40)
+        cv.create_line([(x1 - 42, y0 + 15), (x1 - 22, y0 + 33)], fill=P['text_muted'], width=4)
+        cv.create_line([(x1 - 42, y0 + 33), (x1 - 22, y0 + 15)], fill=P['text_muted'], width=4)
+        cv.create_line(x0 + 16, y0 + 48, x1 - 16, y0 + 48, fill=P['card_edge'], width=2)
+    _vol_tracks, _vol_row_items, _vol_mutes, _vol_expands = {}, {}, {}, {}
+    _vol_rows = []
+    _vol_vis = set()
+    if not defs:
+        cv.create_text(640, content_top + ROW_H // 2, text=STR['vol_no_apps'],
+                       fill=P['text_muted'], font=FOOTER_FONT, anchor='center')
+    for i, (kind, key, label, vol, muted, expandable) in enumerate(defs):
+        _draw_vol_row(P, i, content_top + i * ROW_H - _vol_scroll, x0, x1,
+                      kind, key, label, vol, muted, expandable)
+    for i in range(len(defs)):
+        if i not in _vol_vis:
+            cv.itemconfigure('volrow%d' % i, state='hidden')
+    if content_h > view_h:
+        _vol_thumb = draw_scrollbar(x1 - 14, content_top + 4, x1 - 5, content_bottom - 4,
+                                     _vol_scroll, content_h, view_h, P)
+    else:
+        _vol_thumb = None
+    # Separator, then the master slider strip (unchanged layout,
+    # now at the panel's bottom edge).
+    my0 = y1 - master_h
+    cy = (my0 + y1) // 2
+    cv.create_line(x0 + 16, content_bottom + 6, x1 - 16, content_bottom + 6, fill=P['card_edge'], width=2)
+    _slider_mute = (x0 + 8, my0 + 8, x0 + 64, y1 - 8)
     draw_placeholder_volume(x0 + 36, cy, P['text_muted'] if volume_muted else P['text_name'],
                             volume_muted, volume_pct)
-    _slider_minus = (x0 + 72, y0 + 8, x0 + 128, y1 - 8)
-    _slider_plus = (x1 - 152, y0 + 8, x1 - 96, y1 - 8)
+    _slider_minus = (x0 + 72, my0 + 8, x0 + 128, y1 - 8)
+    _slider_plus = (x1 - 152, my0 + 8, x1 - 96, y1 - 8)
     for rect, glyph in ((_slider_minus, '-'), (_slider_plus, '+')):
         bcx, bcy = (rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2
         br = 22
@@ -2031,6 +2338,117 @@ def _update_slider_fast():
         cv.itemconfigure(_slider_label,
                          text='--%' if volume_pct is None else '%d%%' % volume_pct,
                          fill=muted if volume_muted else normal)
+    return True
+
+def _draw_vol_row(P, i, y_top, x0, x1, kind, key, label, vol, muted, expandable):
+    """One app/stream row: mute button, expand arrow (groups
+    with several streams), name, slider track, percent. Items
+    are tagged for fast scrolling; hit rects are registered
+    only when the row is fully visible."""
+    global _vol_vis
+    ROW_H = 56
+    cy = y_top + ROW_H // 2
+    rtag = ('volcontent', 'volrow%d' % i)
+    full = y_top >= _vol_view[0] and y_top + ROW_H <= _vol_view[1]
+    if full:
+        _vol_vis.add(i)
+        _vol_rows.append((x0 + 8, y_top, x1 - 8, y_top + ROW_H, kind, key))
+        _vol_mutes[(kind, key)] = (x0 + 8, y_top + 4, x0 + 64, y_top + 52)
+        if expandable:
+            _vol_expands[key] = (x0 + 70, y_top + 4, x0 + 114, y_top + 52)
+    icon_ids = draw_placeholder_volume(x0 + 36, cy, P['text_muted'] if muted else P['text_name'],
+                                       muted, int(round(vol * 100)))
+    for iid in icon_ids:
+        cv.addtag_withtag('volcontent', iid)
+        cv.addtag_withtag('volrow%d' % i, iid)
+    if expandable:
+        cv.create_line([(x0 + 86, cy - 10), (x0 + 98, cy), (x0 + 86, cy + 10)],
+                       fill=P['text_muted'], width=4, capstyle='projecting', joinstyle='round', tag=rtag)
+    # Name sits right after the mute icon (and arrow, when
+    # present); the track starts earlier and ends with clear
+    # air before the percent label (its thumb used to cover
+    # the "1" of 100%).
+    name_x = x0 + 122 if expandable else x0 + 80
+    tx0, tx1, th, r = x0 + 272, x1 - 116, 12, 13
+    if full:
+        _vol_tracks[(kind, key)] = (tx0, tx1, cy)
+    cv.create_text(name_x, cy, text=fit_text(label, tx0 - name_x - 10, VOL_NAME_FONT),
+                   fill=P['text_title'] if vol > 0 else P['text_muted'],
+                   font=VOL_NAME_FONT, anchor='w', tag=rtag)
+    cv.create_rectangle(tx0, cy - th // 2, tx1, cy + th // 2, fill=P['card'], outline=P['card_edge'], width=2, tag=rtag)
+    fx = tx0 + round((tx1 - tx0) * vol)
+    fill_id = cv.create_rectangle(tx0, cy - th // 2, fx, cy + th // 2, fill=P['accent'], outline='', tag=rtag)
+    thumb_id = cv.create_oval(fx - r, cy - r, fx + r, cy + r, fill=P['text_title'], outline=P['accent'], width=3, tag=rtag)
+    pct_id = cv.create_text(x1 - 16, cy, text='%d%%' % int(round(vol * 100)),
+                            fill=P['text_muted'] if muted else P['text_title'],
+                            font=('Sans', 20, 'bold'), anchor='e', tag=rtag)
+    _vol_row_items[(kind, key)] = (fill_id, thumb_id, pct_id)
+    cv.create_line(x0 + 16, y_top + ROW_H, x1 - 16, y_top + ROW_H, fill=P['card_edge'], width=1, tag=rtag)
+
+def _refresh_vol_vis():
+    """After a fast vol-list scroll: show/hide changed rows and
+    rebuild hit rects (same layout math as _draw_vol_row)."""
+    global _vol_vis, _vol_rows, _vol_tracks, _vol_mutes, _vol_expands
+    ct, cb = _vol_view
+    W = _vol_menu_w
+    x0 = (1280 - W) // 2
+    x1 = x0 + W
+    vis = set()
+    rows, tracks, mutes, expands = [], {}, {}, {}
+    for i, (kind, key, label, vol, muted, expandable) in enumerate(_vol_row_defs):
+        y_top = ct + i * 56 - _vol_scroll
+        if y_top < ct or y_top + 56 > cb:
+            continue
+        vis.add(i)
+        cy = y_top + 28
+        rows.append((x0 + 8, y_top, x1 - 8, y_top + 56, kind, key))
+        tracks[(kind, key)] = (x0 + 272, x1 - 116, cy)
+        mutes[(kind, key)] = (x0 + 8, y_top + 4, x0 + 64, y_top + 52)
+        if expandable:
+            expands[key] = (x0 + 70, y_top + 4, x0 + 114, y_top + 52)
+    for i in vis ^ _vol_vis:
+        cv.itemconfigure('volrow%d' % i, state='normal' if i in vis else 'hidden')
+    _vol_vis, _vol_rows, _vol_tracks, _vol_mutes, _vol_expands = vis, rows, tracks, mutes, expands
+
+def scroll_vol_to(new_offset):
+    """Fast-path app-list scroll (see scroll_main_to)."""
+    global _vol_scroll
+    clamped = _clamp_scroll(new_offset, _vol_content_h, _vol_view_h)
+    delta = clamped - _vol_scroll
+    if not delta:
+        return False
+    _vol_scroll = clamped
+    cv.move('volcontent', 0, -delta)
+    _move_thumb(_vol_thumb, clamped, _vol_content_h, _vol_view_h)
+    _refresh_vol_vis()
+    return True
+
+def _update_app_slider_fast(kind, key):
+    """Reposition one app row's fill/thumb/percent after a local
+    volume change (no redraw)."""
+    items = _vol_row_items.get((kind, key))
+    track = _vol_tracks.get((kind, key))
+    if not items or not track:
+        return False
+    if kind == 'group':
+        g = _group_of(key)
+        if g is None:
+            return False
+        vol = g['vol']
+    else:
+        s = next((s for s in _app_streams if s['id'] == key), None)
+        if s is None:
+            return False
+        vol = s['vol']
+    fill_id, thumb_id, pct_id = items
+    tx0, tx1, cy = track
+    th, r = 12, 13
+    fx = tx0 + round((tx1 - tx0) * vol)
+    cv.coords(fill_id, tx0, cy - th // 2, fx, cy + th // 2)
+    cv.moveto(thumb_id, fx - r, cy - r)
+    normal, muted_c = _slider_label_colors
+    cv.itemconfigure(pct_id, text='%d%%' % int(round(vol * 100)),
+                     fill=muted_c if vol <= 0.001 else normal)
     return True
 
 def draw_bluetooth_panel(P):
@@ -2128,6 +2546,20 @@ def draw_bluetooth_panel(P):
                    fill=P['text_name'] if powered else P['text_muted'], font=FOOTER_FONT, anchor='e')
     cv.create_line(x0 + 16, y0 + HEADER_H, x1 - 16, y0 + HEADER_H, fill=P['card_edge'], width=2)
 
+def _footer_pill_pts(rx0, ry0, rx1, ry1):
+    """Rounded-rect points following a footer widget's own
+    bounds (inset from its touch target). Shared by the
+    pressed feedback and the panel-open outline."""
+    qx0, qy0, qx1, qy1 = rx0 + 4, ry0 + 6, rx1 - 4, ry1 - 6
+    qr = max(8, (qy1 - qy0) // 2 - 2)
+    pts = []
+    for ccx, ccy, a0 in ((qx1 - qr, qy0 + qr, -90), (qx1 - qr, qy1 - qr, 0),
+                         (qx0 + qr, qy1 - qr, 90), (qx0 + qr, qy0 + qr, 180)):
+        for ang in range(a0, a0 + 91, 15):
+            a = math.radians(ang)
+            pts += [ccx + qr * math.cos(a), ccy + qr * math.sin(a)]
+    return pts
+
 def draw_footer(P):
     """Info bar fixed to the bottom of the screen (full width,
     below the switcher panel, which is centered): date/time left,
@@ -2212,23 +2644,25 @@ def draw_footer(P):
             cx = text_right - FOOTER_FONT.measure(pct_text) - 25
             cv.create_line([(cx + 2, fy + 1), (cx + 9, fy + 9), (cx + 20, fy - 11)],
                            fill=P['accent'], width=4, capstyle='projecting', joinstyle='round')
+    # Outline while a widget's panel is open (volume/Bluetooth
+    # icon stays outlined until its panel closes), plus the
+    # filled press feedback on top while a finger is down.
+    active = 'volume' if volume_open else ('bluetooth' if bt_open else None)
+    if active and active != _footer_pressed:
+        for (rx0, ry0, rx1, ry1, rname) in FOOTER_RECTS:
+            if rname == active:
+                cv.create_polygon(_footer_pill_pts(rx0, ry0, rx1, ry1),
+                                  fill='', outline=P['accent'], width=3)
+                break
     if _footer_pressed:
         # Press feedback like a web :active state: a rounded-rect
         # that follows the touched element's own bounds (icon
         # target or the whole date text), tinted stipple so the
-        # glyph shows through dimmed, as if it sank in. Nothing
-        # is drawn at rest — no button chrome until touched.
+        # glyph shows through dimmed, as if it sank in.
         for (rx0, ry0, rx1, ry1, rname) in FOOTER_RECTS:
             if rname == _footer_pressed:
-                qx0, qy0, qx1, qy1 = rx0 + 4, ry0 + 6, rx1 - 4, ry1 - 6
-                qr = max(8, (qy1 - qy0) // 2 - 2)
-                pts = []
-                for ccx, ccy, a0 in ((qx1 - qr, qy0 + qr, -90), (qx1 - qr, qy1 - qr, 0),
-                                     (qx0 + qr, qy1 - qr, 90), (qx0 + qr, qy0 + qr, 180)):
-                    for ang in range(a0, a0 + 91, 15):
-                        a = math.radians(ang)
-                        pts += [ccx + qr * math.cos(a), ccy + qr * math.sin(a)]
-                cv.create_polygon(pts, fill=_mix(P['accent'], P['panel'], 0.30),
+                cv.create_polygon(_footer_pill_pts(rx0, ry0, rx1, ry1),
+                                  fill=_mix(P['accent'], P['panel'], 0.30),
                                   stipple='gray50', outline=P['accent'], width=2)
                 break
 
@@ -2388,7 +2822,7 @@ def draw(sess):
     root.update_idletasks()
 
 def end_session(commit):
-    global session, volume_open, _vol_drag, bt_open, _footer_pressed, _press_info
+    global session, volume_open, _vol_drag, bt_open, _footer_pressed, _press_info, _vol_popup_group, _vol_scroll, _vol_drag_app
     if session is None:
         return
     volume_open = False
@@ -2396,6 +2830,9 @@ def end_session(commit):
     bt_open = False
     _footer_pressed = None
     _press_info = None
+    _vol_popup_group = None
+    _vol_scroll = 0
+    _vol_drag_app = None
     flush_volume()
     unsuppress_volume_overlay()
     chosen = session.commit() if commit else (session.cancel() or None)
@@ -2403,7 +2840,7 @@ def end_session(commit):
     mru_push(chosen) if chosen else None
 
 def on_canvas_click(event):
-    global session, volume_open, _vol_drag, _vol_last_pct, bt_open, _footer_pressed, _pointer_down, _press_info
+    global session, volume_open, _vol_drag, _vol_last_pct, bt_open, _footer_pressed, _pointer_down, _press_info, _vol_popup_group, _vol_scroll, _vol_drag_app, _app_streams, _apps_snapshot, _app_last_send, _app_last_pct
     if session is None:
         return
     _pointer_down = True
@@ -2412,6 +2849,44 @@ def on_canvas_click(event):
     if volume_open and _slider_panel:
         px0, py0, px1, py1 = _slider_panel
         if px0 <= event.x <= px1 and py0 <= event.y <= py1:
+            # Per-app list (above the master strip): popup
+            # header buttons, row mute/expand/track controls.
+            for rect in (_vol_back, _vol_close):
+                if rect and rect[0] <= event.x <= rect[2] and rect[1] <= event.y <= rect[3]:
+                    _vol_popup_group = None
+                    _vol_scroll = 0
+                    draw(session)
+                    return
+            for (kind, key), rect in list(_vol_mutes.items()):
+                if rect[0] <= event.x <= rect[2] and rect[1] <= event.y <= rect[3]:
+                    _toggle_app_mute(kind, key)
+                    draw(session)
+                    return
+            for key, rect in list(_vol_expands.items()):
+                if rect[0] <= event.x <= rect[2] and rect[1] <= event.y <= rect[3]:
+                    _vol_popup_group = key
+                    _vol_scroll = 0
+                    log('expand app streams:', key)
+                    draw(session)
+                    return
+            for (kind, key), (tx0, tx1, tcy) in list(_vol_tracks.items()):
+                if tx0 - 8 <= event.x <= tx1 + 8 and tcy - 28 <= event.y <= tcy + 28:
+                    _vol_drag_app = (kind, key)
+                    _app_last_send = 0.0
+                    _app_last_pct = None
+                    _app_drag_apply(kind, key, (event.x - tx0) / (tx1 - tx0))
+                    try:
+                        _update_app_slider_fast(kind, key)
+                    except Exception:
+                        draw(session)
+                    return
+            for (rx0, ry0, rx1, ry1, kind, key) in _vol_rows:
+                if rx0 <= event.x <= rx1 and ry0 <= event.y <= ry1:
+                    if _vol_content_h > _vol_view_h:
+                        _press_info = {'target': 'vol', 'tap': None,
+                                       'start_y': event.y, 'last_y': event.y,
+                                       'moved': False}
+                    return  # row body: scroll-drag candidate / consumed
             mx0, my0, mx1, my1 = _slider_mute
             if mx0 <= event.x <= mx1 and my0 <= event.y <= my1:
                 toggle_volume_mute()
@@ -2472,10 +2947,19 @@ def on_canvas_click(event):
         if name == 'volume':
             if volume_open:
                 volume_open = False
+                _vol_popup_group = None
+                _vol_scroll = 0
                 flush_volume()
             else:
                 bt_open = False
                 refresh_volume(force=True)
+                try:
+                    _app_streams = _fetch_app_streams()
+                    _apps_snapshot = _apps_snapshot_of(_app_streams)
+                except Exception as e:
+                    log('per-app volume fetch failed:', e)
+                _vol_popup_group = None
+                _vol_scroll = 0
                 volume_open = True
             log('touch footer tap: volume slider ->', volume_open)
             draw(session)
@@ -2485,6 +2969,8 @@ def on_canvas_click(event):
             else:
                 if volume_open:
                     volume_open = False
+                    _vol_popup_group = None
+                    _vol_scroll = 0
                     flush_volume()
                 _bt_state(force=True)
                 bt_open = True
@@ -2524,7 +3010,7 @@ def on_canvas_click(event):
         end_session(commit=False)
 
 def on_canvas_motion(event):
-    global _bt_scroll
+    global _bt_scroll, _vol_scroll
     if session is None:
         return
     if _vol_drag:
@@ -2539,6 +3025,18 @@ def on_canvas_motion(event):
             log('slider fast update failed, redrawing:', e)
             draw(session)
         return
+    if _vol_drag_app:
+        kind, key = _vol_drag_app
+        track = _vol_tracks.get((kind, key))
+        if track is not None:
+            tx0, tx1, tcy = track
+            _app_drag_apply(kind, key, (event.x - tx0) / (tx1 - tx0))
+            try:
+                _update_app_slider_fast(kind, key)
+            except Exception as e:
+                log('app slider fast update failed, redrawing:', e)
+                draw(session)
+        return
     if _press_info:
         if abs(event.y - _press_info['start_y']) > 14:
             _press_info['moved'] = True
@@ -2552,12 +3050,16 @@ def on_canvas_motion(event):
                 try:
                     if _press_info['target'] == 'bt':
                         scroll_bt_to(_bt_scroll - dy)
+                    elif _press_info['target'] == 'vol':
+                        scroll_vol_to(_vol_scroll - dy)
                     else:
                         scroll_main_to(session.scroll - dy)
                 except Exception as e:
                     log('fast scroll failed, redrawing:', e)
                     if _press_info['target'] == 'bt':
                         _bt_scroll = _clamp_scroll(_bt_scroll - dy, _bt_content_h, _bt_view_h)
+                    elif _press_info['target'] == 'vol':
+                        _vol_scroll = _clamp_scroll(_vol_scroll - dy, _vol_content_h, _vol_view_h)
                     else:
                         g = _switcher_geom(session)
                         session.scroll = _clamp_scroll(session.scroll - dy,
@@ -2572,7 +3074,7 @@ def on_canvas_cursor_motion(event):
         _set_cursor_shown(True)
 
 def on_canvas_wheel(event):
-    global _bt_scroll
+    global _bt_scroll, _vol_scroll
     if session is None:
         return
     log('wheel num=%s at %d,%d bt_open=%s volume_open=%s' % (event.num, event.x, event.y, bt_open, volume_open))
@@ -2589,6 +3091,15 @@ def on_canvas_wheel(event):
                 draw(session)
         return
     if volume_open:
+        if _slider_panel and _slider_panel[0] <= event.x <= _slider_panel[2] \
+                and _vol_view[0] <= event.y <= _vol_view[1] and _vol_content_h > _vol_view_h:
+            try:
+                scroll_vol_to(_vol_scroll + direction * 56)
+            except Exception as e:
+                log('vol fast scroll failed, redrawing:', e)
+                _vol_scroll = _clamp_scroll(_vol_scroll + direction * 56,
+                                            _vol_content_h, _vol_view_h)
+                draw(session)
         return
     g = _switcher_geom(session)
     if g['content_h'] > g['view_h']:
@@ -2602,7 +3113,7 @@ def on_canvas_wheel(event):
             draw(session)
 
 def on_canvas_release(event):
-    global _vol_drag, _vol_last_pct, _vol_pending, _footer_pressed, _pointer_down, _press_info, _bt_scroll
+    global _vol_drag, _vol_last_pct, _vol_pending, _footer_pressed, _pointer_down, _press_info, _bt_scroll, _vol_drag_app, _app_last_send, _app_last_pct
     _pointer_down = False
     if _vol_drag:
         _vol_drag = False
@@ -2617,6 +3128,25 @@ def on_canvas_release(event):
                     draw(session)
             except Exception:
                 draw(session)
+    if _vol_drag_app:
+        kind, key = _vol_drag_app
+        _vol_drag_app = None
+        # Final send at the released level (bypass throttle).
+        if kind == 'group':
+            g = _group_of(key)
+            frac = g['vol'] if g else 0.0
+        else:
+            s = next((s for s in _app_streams if s['id'] == key), None)
+            frac = s['vol'] if s else 0.0
+        _app_last_send = 0.0
+        _app_last_pct = None
+        _app_drag_apply(kind, key, frac)
+        log('app slider released', kind, key, '-> %.0f%%' % (frac * 100))
+        if session is not None:
+            try:
+                _update_app_slider_fast(kind, key)
+            except Exception:
+                draw(session)
     if _press_info and session is not None:
         info = _press_info
         _press_info = None
@@ -2626,6 +3156,8 @@ def on_canvas_release(event):
             try:
                 if info['target'] == 'bt':
                     scroll_bt_to(_snap_scroll(_bt_scroll, BT_ROW_H, _bt_content_h, _bt_view_h))
+                elif info['target'] == 'vol':
+                    scroll_vol_to(_snap_scroll(_vol_scroll, 56, _vol_content_h, _vol_view_h))
                 else:
                     g = _switcher_geom(session)
                     scroll_main_to(_snap_scroll(session.scroll, g['step'],
@@ -2658,7 +3190,7 @@ cv.bind('<Button-4>', on_canvas_wheel)
 cv.bind('<Button-5>', on_canvas_wheel)
 
 def poll_events():
-    global session, alt_down, shift_down, meta_down_at, meta_other, _footer_stamp, volume_open, _focus_stolen, bt_open
+    global session, alt_down, shift_down, meta_down_at, meta_other, _footer_stamp, volume_open, _focus_stolen, bt_open, _vol_popup_group, _vol_scroll
     try:
         while True:
             devname, name, val = ev_queue.get_nowait()
@@ -2737,6 +3269,12 @@ def poll_events():
                         draw(session)
                     continue
                 if volume_open and name == 'ESC':
+                    if _vol_popup_group is not None:
+                        # Layered close: popup first, panel second.
+                        _vol_popup_group = None
+                        _vol_scroll = 0
+                        draw(session)
+                        continue
                     volume_open = False
                     flush_volume()
                     draw(session)
@@ -2745,6 +3283,8 @@ def poll_events():
                     # Enter closes the volume slider; it must not
                     # commit the app switch while adjusting.
                     volume_open = False
+                    _vol_popup_group = None
+                    _vol_scroll = 0
                     flush_volume()
                     draw(session)
                     continue
@@ -2785,6 +3325,9 @@ def poll_events():
     # Finished bluetooth connect/disconnect workers: refresh the
     # panel state on the main thread (workers never touch Tk).
     if _drain_bt_done() and session is not None and bt_open:
+        draw(session)
+    # Per-app volume poll (2s thread): redraw only on change.
+    if _drain_apps() and session is not None and volume_open:
         draw(session)
     root.after(25, poll_events)
 

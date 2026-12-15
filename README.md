@@ -114,7 +114,11 @@ changes.
   volume is live — tapping its icon opens a touch slider above
   the bar (drag to set the default sink via PipeWire/`wpctl`, tap
   the speaker to mute; arrow keys adjust while it is open), and
-  the icon reflects mute/level. Bluetooth lists paired devices
+  the icon reflects mute/level. Above the master slider, the
+  panel lists per-app volumes (Steam Audio per-stream API,
+  grouped by app; the expand arrow opens that app's individual
+  streams with a back/X header; the list refreshes itself every
+  2 seconds while open). Bluetooth lists paired devices
   with connected ones marked; tapping a device connects it (or
   disconnects it when already connected) via `bluetoothctl`,
   and a button at the bottom of the panel opens Steam's own
