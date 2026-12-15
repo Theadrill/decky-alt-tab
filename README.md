@@ -95,8 +95,6 @@ changes.
 ## Limitations
 
 - Game Mode only; a physical keyboard is required for Alt+Tab.
-- The switcher's fake app (777001) also appears in the Steam home menu's
-  running-apps list while the plugin is enabled.
 - Thumbnails are snapshots, not live video. Each app's snapshot is
   cached for 5 minutes (per-app timer, `ALTTAB_THUMB_TTL` seconds) and
   re-captured after expiry. Games that present via direct scanout
