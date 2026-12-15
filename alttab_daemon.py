@@ -2854,6 +2854,15 @@ def on_canvas_click(event):
         if px0 <= event.x <= px1 and py0 <= event.y <= py1:
             # Per-app list (above the master strip): popup
             # header buttons, row mute/expand/track controls.
+            # The whole header bar (with the app name) goes
+            # back, not just the chevron/X buttons.
+            if _vol_popup_group is not None and _vol_back \
+                    and py0 <= event.y <= _vol_back[3]:
+                _vol_popup_group = None
+                _vol_scroll = 0
+                log('vol popup back (header tap)')
+                draw(session)
+                return
             for rect in (_vol_back, _vol_close):
                 if rect and rect[0] <= event.x <= rect[2] and rect[1] <= event.y <= rect[3]:
                     _vol_popup_group = None
@@ -2866,7 +2875,11 @@ def on_canvas_click(event):
                     draw(session)
                     return
             for key, rect in list(_vol_expands.items()):
-                if rect[0] <= event.x <= rect[2] and rect[1] <= event.y <= rect[3]:
+                # The whole name area expands too, not just the
+                # arrow: hit zone stretches from the arrow to
+                # just before the slider track.
+                tx0 = _vol_tracks.get(('group', key), (rect[2],))[0]
+                if rect[0] <= event.x <= tx0 - 8 and rect[1] <= event.y <= rect[3]:
                     _vol_popup_group = key
                     _vol_scroll = 0
                     log('expand app streams:', key)
