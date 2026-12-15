@@ -81,7 +81,11 @@ A fixed info bar sits at the very bottom of the screen (full width,
 below the centered switcher panel): the current
 date/time on the left and the battery level (read from
 `/sys/class/power_supply/BAT*`) on the right, both following the same
-theme palette. The bar is touch-sized: 64px-tall widget targets
+theme palette. Tapping the date/time opens a calendar flyout above
+it (Windows 11 scheme: today's full-date header with a collapse
+chevron, month/year row with prev/next triangles, Sunday-first
+6×7 grid with today filled in the accent color; tapping a day
+selects it). The bar is touch-sized: 64px-tall widget targets
 with 10px spacing and 28px edge margins (Material Design's 48dp
 minimum target / Apple HIG's 44pt, exceeded). It can be turned off
 in the plugin menu ("Info bar").
@@ -95,8 +99,12 @@ changes.
   running-apps list while the plugin is enabled.
 - Thumbnails are snapshots, not live video. Each app's snapshot is
   cached for 5 minutes (per-app timer, `ALTTAB_THUMB_TTL` seconds) and
-  re-captured after expiry. Some fullscreen games may not be capturable
-  and fall back to their icon.
+  re-captured after expiry. Games that present via direct scanout
+  (common with Vulkan/Proton titles) have no CPU-readable window
+  buffer, so their snapshot reads back black and the icon is shown
+  instead — except for the app focused when the switcher opens,
+  whose preview is grabbed from gamescope's composited frame
+  (`gamescopectl screenshot`) and cached the same way.
 - Switching rides on gamescope's fade transitions (~200 ms each way).
 - Touch gestures are listen-only, so the start of a gesture (touch
   down plus the first ~20 px of travel) still reaches the running app
@@ -110,8 +118,9 @@ changes.
 
 ## Roadmap
 
-- Info-bar widgets: date/time and battery are implemented, and
-  volume is live — tapping its icon opens a touch slider above
+- Info-bar widgets: date/time (tapping it opens a calendar
+  flyout) and battery are implemented, and volume is live —
+  tapping its icon opens a touch slider above
   the bar (drag to set the default sink via PipeWire/`wpctl`, tap
   the speaker to mute; arrow keys adjust while it is open), and
   the icon reflects mute/level. Above the master slider, the

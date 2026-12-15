@@ -27,6 +27,7 @@ import subprocess
 import sys
 import threading
 import time
+import datetime
 import urllib.parse
 
 os.environ['DISPLAY'] = ':1'
@@ -78,6 +79,12 @@ STR = {
            'wifi_new': 'Find new networks',
            'bt_none': '(no paired devices)', 'bt_on': 'On', 'bt_off': 'Off',
            'bt_more': '+%d more',
+           'cal_months': ['January', 'February', 'March', 'April',
+                          'May', 'June', 'July', 'August',
+                          'September', 'October', 'November', 'December'],
+           'cal_wd2': ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'],
+           'cal_wd_full': ['Sunday', 'Monday', 'Tuesday', 'Wednesday',
+                           'Thursday', 'Friday', 'Saturday'],
            'wd': ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'],
            'mon': ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
                    'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']},
@@ -92,6 +99,13 @@ STR = {
            'wifi_new': 'Procurar novas redes',
            'bt_none': '(nenhum dispositivo pareado)', 'bt_on': 'Ligado', 'bt_off': 'Desligado',
            'bt_more': '+%d mais',
+           'cal_months': ['janeiro', 'fevereiro', 'março', 'abril',
+                          'maio', 'junho', 'julho', 'agosto',
+                          'setembro', 'outubro', 'novembro', 'dezembro'],
+           'cal_wd2': ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'],
+           'cal_wd_full': ['domingo', 'segunda-feira', 'terça-feira',
+                           'quarta-feira', 'quinta-feira', 'sexta-feira',
+                           'sábado'],
            'wd': ['seg', 'ter', 'qua', 'qui', 'sex', 'sáb', 'dom'],
            'mon': ['jan', 'fev', 'mar', 'abr', 'mai', 'jun',
                    'jul', 'ago', 'set', 'out', 'nov', 'dez']},
@@ -1164,6 +1178,19 @@ def _x11():
 THUMB_TTL = int(os.environ.get('ALTTAB_THUMB_TTL', '300'))
 LAYOUT = os.environ.get('ALTTAB_LAYOUT', 'thumbs').lower()
 
+def _ppm_all_black(path):
+    """True if a P6 PPM we wrote contains only black pixels
+    (header is `P6\n<w> <h>\n255\n`; pixel data follows)."""
+    try:
+        with open(path, 'rb') as f:
+            data = f.read()
+        idx = data.find(b'255\n')
+        if idx < 0:
+            return False
+        return not data[idx + 4:].strip(b'\x00')
+    except Exception:
+        return False
+
 def capture_thumb(appid, win):
     """Snapshot a window via XGetImage -> scaled PPM -> Tk PhotoImage (or None).
 
@@ -1176,8 +1203,18 @@ def capture_thumb(appid, win):
     cache_path = os.path.join(ICON_DIR, 'thumb_%s_%s.ppm' % (appid, win))
     try:
         if os.path.exists(cache_path) and time.time() - os.path.getmtime(cache_path) < THUMB_TTL:
-            log('thumb cache hit', appid)
-            return tk.PhotoImage(file=cache_path)
+            if _ppm_all_black(cache_path):
+                # A previously cached all-black frame (direct-scanout
+                # game whose X window buffer reads back empty):
+                # drop it and recapture instead of serving black.
+                log('thumb cache black, recapturing', appid)
+                try:
+                    os.remove(cache_path)
+                except Exception:
+                    pass
+            else:
+                log('thumb cache hit', appid)
+                return tk.PhotoImage(file=cache_path)
     except Exception:
         pass
     try:
@@ -1198,15 +1235,26 @@ def capture_thumb(appid, win):
             BOXW, BOXH = 184, 116
             s = min(BOXW / w, BOXH / h)
             tw = max(1, round(w * s)); th = max(1, round(h * s))
+            any_nonzero = False
             buf = bytearray(b'P6\n%d %d\n255\n' % (tw, th))
             for yy in range(th):
                 sy = min(h - 1, yy * h // th)
                 for xx in range(tw):
                     sx = min(w - 1, xx * w // tw)
                     p = lib.XGetPixel(img, sx, sy)
-                    buf += bytes(((p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff))
+                    r8, g8, b8 = (p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff
+                    if r8 | g8 | b8:
+                        any_nonzero = True
+                    buf += bytes((r8, g8, b8))
         finally:
             lib.XDestroyImage(img)
+        if not any_nonzero:
+            # Direct-scanout window (typical Vulkan/Proton game):
+            # gamescope never produces a CPU-readable copy, so
+            # XGetImage reads back pure black. Don't cache it (it
+            # would poison the TTL cache); fall back to the icon.
+            log('capture_thumb black (scanout window), skipping', appid)
+            return None
         path = os.path.join(ICON_DIR, 'thumb_%s_%s.ppm' % (appid, win))
         with open(path, 'wb') as f:
             f.write(bytes(buf))
@@ -1214,6 +1262,69 @@ def capture_thumb(appid, win):
     except Exception as e:
         log('capture_thumb fail', appid, win, e)
         return None
+
+def capture_thumb_focused(appid, win):
+    """Thumbnail for the currently-focused app via a composited
+    frame grab (`gamescopectl screenshot`) instead of XGetImage.
+    Direct-scanout games read back pure black through their X
+    window, but gamescope's screenshot always sees the presented
+    frame. Only usable for the app visible before the baselayer
+    flip (the current app when the switcher opens); writes into
+    the same per-app TTL cache as capture_thumb."""
+    cache_path = os.path.join(ICON_DIR, 'thumb_%s_%s.ppm' % (appid, win))
+    tmp_png = cache_path + '.shot.png'
+    try:
+        env = _audio_env()
+        env['WAYLAND_DISPLAY'] = os.path.join(
+            env.get('XDG_RUNTIME_DIR') or ('/run/user/%d' % os.getuid()),
+            'gamescope-0')
+        r = subprocess.run(['gamescopectl', 'screenshot', tmp_png, '3'],
+                           capture_output=True, text=True, timeout=6, env=env)
+        if r.returncode != 0:
+            log('focused capture failed', appid,
+                ((r.stderr or '') + (r.stdout or '')).strip()[:120])
+            return None
+        # gamescopectl is fire-and-forget: gamescope writes the
+        # PNG asynchronously (~immediately, but after the command
+        # returns), so poll until the file lands and settles.
+        deadline = time.time() + 3
+        last_size = -1
+        while time.time() < deadline:
+            try:
+                size = os.path.getsize(tmp_png)
+            except OSError:
+                size = -1
+            if size > 0 and size == last_size:
+                break
+            last_size = size
+            time.sleep(0.05)
+        else:
+            log('focused capture timed out', appid)
+            return None
+        img = tk.PhotoImage(file=tmp_png)
+        # Integer subsample down to roughly the 184x116 thumb box
+        # (a 1280x800 frame lands at ~183x114 with factor 7).
+        f = max(1, math.ceil(max(img.width() / 184, img.height() / 116)))
+        if f > 1:
+            img = img.subsample(f, f)
+        img.write(cache_path, format='ppm')
+        if _ppm_all_black(cache_path):
+            log('focused capture black, skipping', appid)
+            try:
+                os.remove(cache_path)
+            except Exception:
+                pass
+            return None
+        log('thumb focused capture', appid, '%dx%d' % (img.width(), img.height()))
+        return tk.PhotoImage(file=cache_path)
+    except Exception as e:
+        log('capture_thumb_focused fail', appid, e)
+        return None
+    finally:
+        try:
+            os.remove(tmp_png)
+        except Exception:
+            pass
 
 def load_icon_image(path, target=44):
     try:
@@ -1233,7 +1344,7 @@ def focusable_apps():
 # ---------------- session state ----------------
 class Session:
     def __init__(self, sticky, via_touch=False):
-        global volume_open, _vol_drag, _vol_pending, bt_open, _footer_pressed, _bt_scroll, _press_info, _vol_popup_group, _vol_scroll, _vol_drag_app, wifi_open, _wifi_scroll
+        global volume_open, _vol_drag, _vol_pending, bt_open, _footer_pressed, _bt_scroll, _press_info, _vol_popup_group, _vol_scroll, _vol_drag_app, wifi_open, _wifi_scroll, cal_open
         volume_open = False
         _vol_drag = False
         _vol_pending = False
@@ -1246,6 +1357,7 @@ class Session:
         _vol_drag_app = None
         wifi_open = False
         _wifi_scroll = 0
+        cal_open = False
         _set_cursor_shown(False)
         suppress_volume_overlay()
         self.sticky = sticky
@@ -1275,6 +1387,11 @@ class Session:
                 self.small_images[appid] = simg
                 self._refs.append(simg)
             thumb = capture_thumb(appid, win) if (win and LAYOUT == 'thumbs') else None
+            if thumb is None and win and appid == self.current and LAYOUT == 'thumbs':
+                # XGetImage came back black/missing for the app
+                # that is currently visible: grab its real frame
+                # from gamescope's composited screenshot instead.
+                thumb = capture_thumb_focused(appid, win)
             if thumb is not None:
                 self.thumbs[appid] = thumb
                 self._refs.append(thumb)
@@ -1389,6 +1506,7 @@ VOL_NAME_FONT = tkfont.Font(family='Sans', size=18)
 VOL_ROW_H = 68  # per-app row height (+21% over 56: easier finger grabs)
 VOL_THUMB_R = 18  # slider thumb radius (36px diameter for touch)
 VOL_TRACK_H = 16
+CAL_TOP_FONT = tkfont.Font(family='Sans', size=16)  # calendar flyout today-header (fit_text needs a Font; 16pt fits the longest pt-BR date in 340px)
 ROW_RECTS = []
 FOOTER_RECTS = []  # (x0, y0, x1, y1, widget name) touch targets in the bottom bar
 
@@ -1434,6 +1552,15 @@ _wifi_button = None  # (x0, y0, x1, y1) of the "find networks" button
 _wifi_power_btn = None  # header power toggle rect (Wi-Fi panel)
 _wifi_pending = {}  # name -> 'connect'/'disconnect' while nmcli runs
 _wifi_done = queue.Queue()  # (name, action, detail) worker -> poll_events
+cal_open = False
+_cal_panel = None  # (x0, y0, x1, y1) of the calendar flyout
+_cal_view = None  # (year, month) currently shown in the flyout
+_cal_selected = None  # datetime.date tapped by the user (ringed)
+_cal_collapsed = False  # flyout header chevron: grid hidden
+_cal_prev_btn = None  # prev/next month triangle hit rects
+_cal_next_btn = None
+_cal_collapse_btn = None  # header chevron hit rect
+_cal_cells = []  # (x0, y0, x1, y1, date) day-cell hit rects
 
 def _clamp_scroll(offset, content_h, view_h):
     return max(0, min(int(offset), max(0, content_h - view_h)))
@@ -1643,10 +1770,19 @@ def read_battery():
     return None
 
 def footer_clock_text():
+    # System local timezone (SteamOS /etc/localtime) via
+    # time.localtime() — follows whatever the user picked.
+    # pt-BR: day-month-year, 24h. en-US: month-day-year, 12h AM/PM.
     now = time.localtime()
-    return '%s, %02d %s %d · %02d:%02d' % (
-        STR['wd'][now.tm_wday], now.tm_mday, STR['mon'][now.tm_mon - 1],
-        now.tm_year, now.tm_hour, now.tm_min)
+    if LANG == 'pt':
+        return '%s, %d %s %d · %02d:%02d' % (
+            STR['wd'][now.tm_wday], now.tm_mday, STR['mon'][now.tm_mon - 1],
+            now.tm_year, now.tm_hour, now.tm_min)
+    hour12 = now.tm_hour % 12 or 12
+    return '%s, %s %d, %d · %d:%02d %s' % (
+        STR['wd'][now.tm_wday], STR['mon'][now.tm_mon - 1], now.tm_mday,
+        now.tm_year, hour12, now.tm_min,
+        'AM' if now.tm_hour < 12 else 'PM')
 
 def _audio_env():
     # The Decky loader service does not carry XDG_RUNTIME_DIR, which
@@ -2827,6 +2963,124 @@ def draw_bluetooth_panel(P):
                                        '__power__' in _bt_pending, P)
     cv.create_line(x0 + 16, y0 + HEADER_H, x1 - 16, y0 + HEADER_H, fill=P['card_edge'], width=2)
 
+def _cal_shift_month(delta):
+    global _cal_view
+    if _cal_view is None:
+        t = datetime.date.today()
+        _cal_view = (t.year, t.month)
+    y, m = _cal_view
+    m += delta
+    y += (m - 1) // 12
+    m = (m - 1) % 12 + 1
+    _cal_view = (y, m)
+
+def draw_cal_panel(P):
+    """Calendar flyout above the date/time widget, in the
+    Windows 11 scheme: a header row with today's full date and
+    a collapse chevron, a month/year row with prev/next-month
+    triangles, the weekday row (Sunday first), and a 6x7 day
+    grid — today filled with the accent color, adjacent-month
+    days muted, the tapped day ringed. Anchored to the left,
+    above the footer widget it opened from."""
+    global _cal_panel, _cal_prev_btn, _cal_next_btn, _cal_collapse_btn, _cal_cells, _cal_view, _cal_selected
+    _cal_cells = []
+    today = datetime.date.today()
+    if _cal_view is None:
+        _cal_view = (today.year, today.month)
+    if _cal_selected is None:
+        _cal_selected = today
+    y, m = _cal_view
+    CELL = 56
+    PAD = 16
+    W = PAD * 2 + 7 * CELL
+    TOP_H = 56
+    MONTH_H = 52
+    WD_H = 36
+    panel_h = TOP_H if _cal_collapsed else TOP_H + MONTH_H + WD_H + 6 * CELL + 14
+    x0 = 16
+    x1 = x0 + W
+    y1 = 800 - FOOTER_H - 16
+    y0 = y1 - panel_h
+    _cal_panel = (x0, y0, x1, y1)
+    cv.create_rectangle(x0, y0, x1, y1, fill=P['panel'], outline=P['panel_edge'], width=3)
+    # Header row: today's full date + collapse chevron button.
+    sun0 = (today.weekday() + 1) % 7  # 0 = Sunday
+    if LANG == 'pt':
+        top_text = '%s, %d de %s' % (STR['cal_wd_full'][sun0], today.day,
+                                     STR['cal_months'][today.month - 1])
+    else:
+        top_text = '%s, %s %d' % (STR['cal_wd_full'][sun0],
+                                  STR['cal_months'][today.month - 1], today.day)
+    bx1 = x1 - PAD
+    top_font = CAL_TOP_FONT
+    top_text = fit_text(top_text, bx1 - 48 - (x0 + PAD + 4), top_font)
+    cv.create_text(x0 + PAD + 4, y0 + TOP_H // 2, text=top_text,
+                   fill=P['text_title'], font=top_font, anchor='w')
+    _cal_collapse_btn = (bx1 - 48, y0 + 4, bx1, y0 + TOP_H - 4)
+    cv.create_rectangle(bx1 - 36, y0 + 10, bx1, y0 + TOP_H - 10,
+                        fill=P['card'], outline=P['card_edge'], width=1)
+    ccx, ccy = bx1 - 18, y0 + TOP_H // 2
+    if _cal_collapsed:
+        pts = [(ccx - 8, ccy + 4), (ccx, ccy - 5), (ccx + 8, ccy + 4)]
+    else:
+        pts = [(ccx - 8, ccy - 4), (ccx, ccy + 5), (ccx + 8, ccy - 4)]
+    cv.create_line(pts, fill=P['text_name'], width=2, capstyle='projecting', joinstyle='round')
+    cv.create_line(x0 + 12, y0 + TOP_H, x1 - 12, y0 + TOP_H, fill=P['card_edge'], width=2)
+    if _cal_collapsed:
+        _cal_prev_btn = _cal_next_btn = None
+        return
+    # Month/year row + prev/next-month triangles (small glyphs,
+    # 48px touch targets, like the Windows 11 flyout).
+    my = y0 + TOP_H
+    if LANG == 'pt':
+        month_text = '%s de %d' % (STR['cal_months'][m - 1].capitalize(), y)
+    else:
+        month_text = '%s %d' % (STR['cal_months'][m - 1], y)
+    cv.create_text(x0 + PAD + 4, my + MONTH_H // 2, text=month_text,
+                   fill=P['text_title'], font=PANEL_BOLD_FONT, anchor='w')
+    for btn, cx in (('prev', x1 - PAD - 76), ('next', x1 - PAD - 28)):
+        rect = (cx - 24, my + 2, cx + 24, my + MONTH_H - 2)
+        cy = my + MONTH_H // 2
+        if btn == 'prev':
+            _cal_prev_btn = rect
+            tri = [(cx - 9, cy + 5), (cx, cy - 6), (cx + 9, cy + 5)]
+        else:
+            _cal_next_btn = rect
+            tri = [(cx - 9, cy - 5), (cx, cy + 6), (cx + 9, cy - 5)]
+        cv.create_polygon(tri, fill=P['text_name'], outline='')
+    # Weekday row (Sunday first, the Windows order).
+    wy = my + MONTH_H
+    for c in range(7):
+        cv.create_text(x0 + PAD + c * CELL + CELL // 2, wy + WD_H // 2,
+                       text=STR['cal_wd2'][c], fill=P['text_muted'],
+                       font=('Sans', 17), anchor='center')
+    # Day grid: always 6 rows x 7, Sunday first.
+    gy = wy + WD_H
+    first = datetime.date(y, m, 1)
+    start = first - datetime.timedelta(days=(first.weekday() + 1) % 7)
+    for idx in range(42):
+        d = start + datetime.timedelta(days=idx)
+        r, c = divmod(idx, 7)
+        cx0 = x0 + PAD + c * CELL
+        cy0 = gy + r * CELL
+        cx, cy = cx0 + CELL // 2, cy0 + CELL // 2
+        _cal_cells.append((cx0, cy0, cx0 + CELL, cy0 + CELL, d))
+        if d == today:
+            cv.create_oval(cx - 25, cy - 25, cx + 25, cy + 25,
+                           fill=P['accent'], outline='')
+            cv.create_text(cx, cy, text=str(d.day), fill=P['text_title'],
+                           font=('Sans', 20, 'bold'), anchor='center')
+        elif d == _cal_selected:
+            cv.create_oval(cx - 25, cy - 25, cx + 25, cy + 25,
+                           fill='', outline=P['accent'], width=3)
+            cv.create_text(cx, cy, text=str(d.day), fill=P['text_title'],
+                           font=('Sans', 20), anchor='center')
+        else:
+            fg = P['text_name'] if (d.year, d.month) == (y, m) \
+                else _mix(P['text_muted'], P['panel'], 0.45)
+            cv.create_text(cx, cy, text=str(d.day), fill=fg,
+                           font=('Sans', 20), anchor='center')
+
 def draw_wifi_panel(P):
     """Saved-networks list above the bottom bar (the Wi-Fi
     counterpart of the Bluetooth panel): connected networks
@@ -2982,8 +3236,9 @@ def draw_footer(P):
     cv.create_line(px0 + 3, fy0, px1 - 3, fy0, fill=P['card_edge'], width=2)
     clock_text = footer_clock_text()
     cv.create_text(px0 + 28, fy, text=clock_text, fill=P['text_muted'], font=FOOTER_FONT, anchor='w')
-    # The date/time widget is a touch target too (calendar later);
-    # for now it only gets press feedback like the other widgets.
+    # The date/time widget toggles the calendar flyout
+    # (draw_cal_panel) and gets the same outline-while-open
+    # treatment as the other widget panels.
     FOOTER_RECTS.append((8, fy0, 28 + FOOTER_FONT.measure(clock_text) + 16, panel_bottom, 'date'))
     bat = read_battery()
     pct_text = ''
@@ -3055,7 +3310,7 @@ def draw_footer(P):
     # Outline while a widget's panel is open (volume/Bluetooth
     # icon stays outlined until its panel closes), plus the
     # filled press feedback on top while a finger is down.
-    active = 'volume' if volume_open else ('bluetooth' if bt_open else ('wifi' if wifi_open else None))
+    active = 'volume' if volume_open else ('bluetooth' if bt_open else ('wifi' if wifi_open else ('date' if cal_open else None)))
     if active and active != _footer_pressed:
         for (rx0, ry0, rx1, ry1, rname) in FOOTER_RECTS:
             if rname == active:
@@ -3099,6 +3354,8 @@ def draw(sess):
             draw_bluetooth_panel(P)
         if wifi_open:
             draw_wifi_panel(P)
+        if cal_open:
+            draw_cal_panel(P)
         root.update_idletasks()
         return
     if LAYOUT != 'thumbs':
@@ -3157,6 +3414,8 @@ def draw(sess):
             draw_bluetooth_panel(P)
         if wifi_open:
             draw_wifi_panel(P)
+        if cal_open:
+            draw_cal_panel(P)
         root.update_idletasks()
         return
     n = len(sess.apps)
@@ -3233,10 +3492,12 @@ def draw(sess):
         draw_bluetooth_panel(P)
     if wifi_open:
         draw_wifi_panel(P)
+    if cal_open:
+        draw_cal_panel(P)
     root.update_idletasks()
 
 def end_session(commit):
-    global session, volume_open, _vol_drag, bt_open, _footer_pressed, _press_info, _vol_popup_group, _vol_scroll, _vol_drag_app, wifi_open, _wifi_scroll
+    global session, volume_open, _vol_drag, bt_open, _footer_pressed, _press_info, _vol_popup_group, _vol_scroll, _vol_drag_app, wifi_open, _wifi_scroll, cal_open
     if session is None:
         return
     volume_open = False
@@ -3249,6 +3510,7 @@ def end_session(commit):
     _vol_drag_app = None
     wifi_open = False
     _wifi_scroll = 0
+    cal_open = False
     flush_volume()
     unsuppress_volume_overlay()
     chosen = session.commit() if commit else (session.cancel() or None)
@@ -3256,7 +3518,7 @@ def end_session(commit):
     mru_push(chosen) if chosen else None
 
 def on_canvas_click(event):
-    global session, volume_open, _vol_drag, _vol_last_pct, bt_open, _footer_pressed, _pointer_down, _press_info, _vol_popup_group, _vol_scroll, _vol_drag_app, _app_streams, _apps_snapshot, _app_last_send, _app_last_pct, wifi_open
+    global session, volume_open, _vol_drag, _vol_last_pct, bt_open, _footer_pressed, _pointer_down, _press_info, _vol_popup_group, _vol_scroll, _vol_drag_app, _app_streams, _apps_snapshot, _app_last_send, _app_last_pct, wifi_open, cal_open, _cal_view, _cal_selected, _cal_collapsed
     if session is None:
         return
     _pointer_down = True
@@ -3399,6 +3661,35 @@ def on_canvas_click(event):
             else:
                 log('touch wifi panel tap (header/body)')
             return
+    if cal_open and _cal_panel:
+        px0, py0, px1, py1 = _cal_panel
+        if px0 <= event.x <= px1 and py0 <= event.y <= py1:
+            if _cal_collapse_btn and _cal_collapse_btn[0] <= event.x <= _cal_collapse_btn[2] \
+                    and _cal_collapse_btn[1] <= event.y <= _cal_collapse_btn[3]:
+                _cal_collapsed = not _cal_collapsed
+                log('touch calendar collapse ->', _cal_collapsed)
+                draw(session)
+                return
+            if not _cal_collapsed:
+                if _cal_prev_btn and _cal_prev_btn[0] <= event.x <= _cal_prev_btn[2] \
+                        and _cal_prev_btn[1] <= event.y <= _cal_prev_btn[3]:
+                    _cal_shift_month(-1)
+                    draw(session)
+                    return
+                if _cal_next_btn and _cal_next_btn[0] <= event.x <= _cal_next_btn[2] \
+                        and _cal_next_btn[1] <= event.y <= _cal_next_btn[3]:
+                    _cal_shift_month(1)
+                    draw(session)
+                    return
+                for (cx0, cy0, cx1, cy1, d) in _cal_cells:
+                    if cx0 <= event.x <= cx1 and cy0 <= event.y <= cy1:
+                        _cal_selected = d
+                        if (d.year, d.month) != _cal_view:
+                            _cal_view = (d.year, d.month)
+                        log('touch calendar day ->', d.isoformat())
+                        draw(session)
+                        return
+            return
     if FOOTER and event.y >= 800 - FOOTER_H:
         # The bottom bar is its own touch zone: taps on widgets
         # there are consumed, never a cancel/commit of the
@@ -3417,6 +3708,7 @@ def on_canvas_click(event):
             else:
                 bt_open = False
                 wifi_open = False
+                cal_open = False
                 refresh_volume(force=True)
                 try:
                     _app_streams = _fetch_app_streams()
@@ -3438,6 +3730,7 @@ def on_canvas_click(event):
                     _vol_scroll = 0
                     flush_volume()
                 wifi_open = False
+                cal_open = False
                 _bt_state(force=True)
                 bt_open = True
             log('touch footer tap: bluetooth panel ->', bt_open)
@@ -3452,9 +3745,28 @@ def on_canvas_click(event):
                     _vol_scroll = 0
                     flush_volume()
                 bt_open = False
+                cal_open = False
                 _wifi_state(force=True)
                 wifi_open = True
             log('touch footer tap: wifi panel ->', wifi_open)
+            draw(session)
+        elif name == 'date':
+            if cal_open:
+                cal_open = False
+            else:
+                if volume_open:
+                    volume_open = False
+                    _vol_popup_group = None
+                    _vol_scroll = 0
+                    flush_volume()
+                bt_open = False
+                wifi_open = False
+                _today = datetime.date.today()
+                _cal_view = (_today.year, _today.month)
+                _cal_selected = _today
+                _cal_collapsed = False
+                cal_open = True
+            log('touch footer tap: calendar panel ->', cal_open)
             draw(session)
         else:
             log('touch footer tap:', name)
@@ -3690,7 +4002,7 @@ cv.bind('<Button-4>', on_canvas_wheel)
 cv.bind('<Button-5>', on_canvas_wheel)
 
 def poll_events():
-    global session, alt_down, shift_down, meta_down_at, meta_other, _footer_stamp, volume_open, _focus_stolen, bt_open, _vol_popup_group, _vol_scroll, wifi_open
+    global session, alt_down, shift_down, meta_down_at, meta_other, _footer_stamp, volume_open, _focus_stolen, bt_open, _vol_popup_group, _vol_scroll, wifi_open, cal_open
     try:
         while True:
             devname, name, val = ev_queue.get_nowait()
@@ -3794,6 +4106,14 @@ def poll_events():
                     continue
                 if wifi_open and name in ('ESC', 'ENTER'):
                     wifi_open = False
+                    draw(session)
+                    continue
+                if cal_open and name in ('LEFT', 'RIGHT'):
+                    _cal_shift_month(1 if name == 'RIGHT' else -1)
+                    draw(session)
+                    continue
+                if cal_open and name in ('ESC', 'ENTER'):
+                    cal_open = False
                     draw(session)
                     continue
                 if name == 'TAB':
