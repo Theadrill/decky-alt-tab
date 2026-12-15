@@ -1150,11 +1150,12 @@ def focusable_apps():
 # ---------------- session state ----------------
 class Session:
     def __init__(self, sticky, via_touch=False):
-        global volume_open, _vol_drag, _vol_pending, bt_open
+        global volume_open, _vol_drag, _vol_pending, bt_open, _footer_pressed
         volume_open = False
         _vol_drag = False
         _vol_pending = False
         bt_open = False
+        _footer_pressed = None
         suppress_volume_overlay()
         self.sticky = sticky
         self.via_touch = via_touch
@@ -1241,6 +1242,10 @@ bt_open = False
 _bt_panel = None  # (x0, y0, x1, y1) of the bluetooth list panel
 _bt_cache = None  # (devices, powered) from read_bluetooth()
 _bt_cache_ts = 0.0
+_footer_pressed = None  # footer widget currently being touched (press feedback)
+_haptic_dev = None
+_haptic_eid = None
+_haptic_tried = False
 _slider_panel = None
 _slider_mute = None
 _slider_minus = None
@@ -1570,6 +1575,39 @@ def _bt_state(force=False):
         _bt_cache_ts = now
     return _bt_cache
 
+def haptic_pulse():
+    """Short rumble pulse for touch feedback on footer widgets.
+    Uses the Steam Input virtual pad's FF_RUMBLE effect (the
+    same path SDL rumble takes to the physical motors)."""
+    global _haptic_dev, _haptic_eid, _haptic_tried
+    try:
+        if _haptic_dev is None:
+            if _haptic_tried:
+                return
+            _haptic_tried = True
+            from evdev.ff import Effect, EffectType, Rumble, Replay, Trigger
+            for p in sorted(glob.glob('/dev/input/event[0-9]*')):
+                try:
+                    d = InputDevice(p)
+                    if ecodes.FF_RUMBLE in d.capabilities().get(ecodes.EV_FF, []):
+                        et = EffectType()
+                        et.ff_rumble_effect = Rumble(strong_magnitude=0x9000, weak_magnitude=0x9000)
+                        _haptic_eid = d.upload_effect(
+                            Effect(ecodes.FF_RUMBLE, -1, 0, Trigger(0, 0),
+                                   Replay(length=70, delay=0), et))
+                        _haptic_dev = d
+                        log('haptic ready, effect', _haptic_eid)
+                        break
+                    d.close()
+                except Exception:
+                    continue
+            if _haptic_dev is None:
+                return
+        _haptic_dev.write(ecodes.EV_FF, _haptic_eid, 1)
+    except Exception:
+        _haptic_dev = None
+        _haptic_tried = False
+
 def draw_placeholder_wifi(cx, fy, color):
     """Wi-Fi fan icon. Placeholder: no radio state behind it yet."""
     doty = fy + 13
@@ -1710,7 +1748,11 @@ def draw_footer(P):
     fy = fy0 + FOOTER_H // 2
     cv.create_rectangle(px0 + 3, fy0, px1 - 3, panel_bottom - 3, fill=P['panel'], outline='')
     cv.create_line(px0 + 3, fy0, px1 - 3, fy0, fill=P['card_edge'], width=2)
-    cv.create_text(px0 + 28, fy, text=footer_clock_text(), fill=P['text_muted'], font=FOOTER_FONT, anchor='w')
+    clock_text = footer_clock_text()
+    cv.create_text(px0 + 28, fy, text=clock_text, fill=P['text_muted'], font=FOOTER_FONT, anchor='w')
+    # The date/time widget is a touch target too (calendar later);
+    # for now it only gets press feedback like the other widgets.
+    FOOTER_RECTS.append((8, fy0, 28 + FOOTER_FONT.measure(clock_text) + 16, panel_bottom, 'date'))
     bat = read_battery()
     pct_text = ''
     status = ''
@@ -1776,6 +1818,25 @@ def draw_footer(P):
             cx = text_right - FOOTER_FONT.measure(pct_text) - 25
             cv.create_line([(cx + 2, fy + 1), (cx + 9, fy + 9), (cx + 20, fy - 11)],
                            fill=P['accent'], width=4, capstyle='projecting', joinstyle='round')
+    if _footer_pressed:
+        # Press feedback like a web :active state: a rounded-rect
+        # that follows the touched element's own bounds (icon
+        # target or the whole date text), tinted stipple so the
+        # glyph shows through dimmed, as if it sank in. Nothing
+        # is drawn at rest — no button chrome until touched.
+        for (rx0, ry0, rx1, ry1, rname) in FOOTER_RECTS:
+            if rname == _footer_pressed:
+                qx0, qy0, qx1, qy1 = rx0 + 4, ry0 + 6, rx1 - 4, ry1 - 6
+                qr = max(8, (qy1 - qy0) // 2 - 2)
+                pts = []
+                for ccx, ccy, a0 in ((qx1 - qr, qy0 + qr, -90), (qx1 - qr, qy1 - qr, 0),
+                                     (qx0 + qr, qy1 - qr, 90), (qx0 + qr, qy0 + qr, 180)):
+                    for ang in range(a0, a0 + 91, 15):
+                        a = math.radians(ang)
+                        pts += [ccx + qr * math.cos(a), ccy + qr * math.sin(a)]
+                cv.create_polygon(pts, fill=_mix(P['accent'], P['panel'], 0.30),
+                                  stipple='gray50', outline=P['accent'], width=2)
+                break
 
 def draw_title_text(sess, max_w):
     hint = STR['hint_touch'] if sess.via_touch else (STR['hint_sticky'] if sess.sticky else STR['hint_alt'])
@@ -1889,12 +1950,13 @@ def draw(sess):
     root.update_idletasks()
 
 def end_session(commit):
-    global session, volume_open, _vol_drag, bt_open
+    global session, volume_open, _vol_drag, bt_open, _footer_pressed
     if session is None:
         return
     volume_open = False
     _vol_drag = False
     bt_open = False
+    _footer_pressed = None
     flush_volume()
     unsuppress_volume_overlay()
     chosen = session.commit() if commit else (session.cancel() or None)
@@ -1902,7 +1964,7 @@ def end_session(commit):
     mru_push(chosen) if chosen else None
 
 def on_canvas_click(event):
-    global session, volume_open, _vol_drag, _vol_last_pct, bt_open
+    global session, volume_open, _vol_drag, _vol_last_pct, bt_open, _footer_pressed
     if session is None:
         return
     if volume_open and _slider_panel:
@@ -1940,6 +2002,9 @@ def on_canvas_click(event):
         # switcher session. The volume widget toggles its slider.
         name = next((n for (x0, y0, x1, y1, n) in FOOTER_RECTS
                      if x0 <= event.x <= x1 and y0 <= event.y <= y1), 'bar')
+        if name in ('date', 'volume', 'bluetooth', 'wifi'):
+            _footer_pressed = name
+            haptic_pulse()
         if name == 'volume':
             if volume_open:
                 volume_open = False
@@ -1963,6 +2028,8 @@ def on_canvas_click(event):
             draw(session)
         else:
             log('touch footer tap:', name)
+            if _footer_pressed == name:
+                draw(session)
         return
     for (x0, y0, x1, y1, idx) in ROW_RECTS:
         if x0 <= event.x <= x1 and y0 <= event.y <= y1:
@@ -1984,7 +2051,7 @@ def on_slider_motion(event):
     draw(session)
 
 def on_slider_release(event):
-    global _vol_drag, _vol_last_pct, _vol_pending
+    global _vol_drag, _vol_last_pct, _vol_pending, _footer_pressed
     if _vol_drag:
         _vol_drag = False
         if volume_pct is not None and volume_pct != _vol_last_pct:
@@ -1992,6 +2059,10 @@ def on_slider_release(event):
             _vol_last_pct = volume_pct
             _vol_pending = False
             log('volume slider released at', volume_pct, '%')
+    if _footer_pressed:
+        _footer_pressed = None
+        if session is not None:
+            draw(session)
 
 cv.bind('<Button-1>', on_canvas_click)
 cv.bind('<B1-Motion>', on_slider_motion)
