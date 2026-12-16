@@ -875,7 +875,26 @@ def mru_thread():
 import tkinter as tk
 import tkinter.font as tkfont
 
-root = tk.Tk()
+def _make_root():
+    # At boot the loader spawns us before gamescope's nested X
+    # display (:1) exists; tk.Tk() raises TclError until it
+    # appears. Wait for it (up to 3 min) instead of dying --
+    # otherwise the plugin stays dead after every reboot until
+    # the user toggles it in the Decky menu.
+    deadline = time.time() + 180
+    attempt = 0
+    while True:
+        try:
+            return tk.Tk()
+        except tk.TclError:
+            if time.time() > deadline:
+                raise
+            attempt += 1
+            if attempt == 1 or attempt % 10 == 0:
+                log('waiting for display :1 ...')
+            time.sleep(0.5)
+
+root = _make_root()
 root.title('AltTabSwitcher')
 root.geometry('1280x800+0+0')
 cv = tk.Canvas(root, width=1280, height=800, bg='#101216', highlightthickness=0)

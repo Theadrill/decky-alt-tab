@@ -2,6 +2,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 
 import decky
@@ -70,6 +71,7 @@ class _DaemonManager:
         self.lang = "en"
         self.last_error = ""
         self._last_start = 0.0
+        self._watchdog_started = False
 
     # -- settings persistence (plugin settings dir, per Decky conventions) --
     def _settings_dir(self):
@@ -191,7 +193,27 @@ class _DaemonManager:
         return False
 
     # -- lifecycle ------------------------------------------------------------
+    def _watchdog(self):
+        # Respawn the daemon if it died while enabled (e.g. it was
+        # spawned at boot before the session display existed).
+        # Without this, recovery only happened opportunistically
+        # from status() -- i.e. when the user opened the plugin
+        # menu -- or via a manual off/on toggle.
+        while True:
+            time.sleep(5)
+            try:
+                if self.enabled and not self._running() \
+                        and time.time() - self._last_start > 10:
+                    decky.logger.warning(
+                        "Alt+Tab Switcher watchdog: daemon not running; restarting")
+                    self.start()
+            except Exception as e:
+                decky.logger.warning("Alt+Tab Switcher watchdog error: %s", e)
+
     def start(self):
+        if not self._watchdog_started:
+            self._watchdog_started = True
+            threading.Thread(target=self._watchdog, daemon=True).start()
         if self._running():
             self.enabled = True
             return
