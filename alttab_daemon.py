@@ -409,22 +409,23 @@ def _ws_recv_frame(sock):
             if fin:
                 return bytes(payload)
 
-def _cdp_evaluate(expr, title_sub='SharedJSContext', timeout=5):
-    """Evaluate JS in a CDP page target (matched by title substring)
-    via a minimal WebSocket client (system python3 has no websockets
-    module)."""
+def _cdp_target_wsurl(title_sub, timeout=5):
+    """WebSocket URL of the first CDP page target whose title
+    contains title_sub."""
     conn = http.client.HTTPConnection('127.0.0.1', 8080, timeout=timeout)
     conn.request('GET', '/json/list')
     resp = conn.getresponse()
     targets = json.loads(resp.read().decode('utf-8', 'ignore'))
     conn.close()
-    wsurl = None
     for t in targets:
         if title_sub in (t.get('title') or '') and t.get('webSocketDebuggerUrl'):
-            wsurl = t['webSocketDebuggerUrl']
-            break
-    if not wsurl:
-        raise RuntimeError('CDP target %r not found' % title_sub)
+            return t['webSocketDebuggerUrl']
+    raise RuntimeError('CDP target %r not found' % title_sub)
+
+def _cdp_connect(title_sub, timeout=5):
+    """Open a minimal WebSocket connection to a CDP page target
+    (system python3 has no websockets module)."""
+    wsurl = _cdp_target_wsurl(title_sub, timeout)
     u = urllib.parse.urlparse(wsurl)
     path = u.path + (('?' + u.query) if u.query else '')
     sock = socket.create_connection((u.hostname, u.port or 8080), timeout=timeout)
@@ -443,23 +444,39 @@ def _cdp_evaluate(expr, title_sub='SharedJSContext', timeout=5):
             buf += chunk
         if b' 101 ' not in buf.split(b'\r\n', 1)[0]:
             raise RuntimeError('websocket handshake failed: %r' % buf[:80])
-        mid = [0]
-        def send(method, params):
-            mid[0] += 1
-            _ws_send_frame(sock, 0x81, json.dumps(
-                {'id': mid[0], 'method': method, 'params': params}).encode())
-            return mid[0]
-        def wait_for(want):
-            while True:
-                msg = json.loads(_ws_recv_frame(sock).decode('utf-8', 'ignore'))
-                if msg.get('id') == want:
-                    return msg
-        send('Runtime.enable', {})
-        wait_for(mid[0])
-        rid = send('Runtime.evaluate', {'expression': expr, 'returnByValue': True, 'awaitPromise': True})
-        msg = wait_for(rid)
-        result = msg.get('result', {}).get('result', {})
-        return result.get('value', json.dumps(msg.get('result', {}))[:200])
+    except Exception:
+        sock.close()
+        raise
+    return sock
+
+class _CdpSession:
+    """Request/response calls over one CDP WebSocket connection."""
+
+    def __init__(self, sock):
+        self.sock = sock
+        self.mid = 0
+
+    def call(self, method, params=None):
+        self.mid += 1
+        _ws_send_frame(self.sock, 0x81, json.dumps(
+            {'id': self.mid, 'method': method, 'params': params or {}}).encode())
+        while True:
+            msg = json.loads(_ws_recv_frame(self.sock).decode('utf-8', 'ignore'))
+            if msg.get('id') == self.mid:
+                return msg.get('result', {})
+
+    def evaluate(self, expr, by_value=True, await_promise=True):
+        return self.call('Runtime.evaluate', {
+            'expression': expr, 'returnByValue': by_value, 'awaitPromise': await_promise})
+
+def _cdp_evaluate(expr, title_sub='SharedJSContext', timeout=5):
+    """Evaluate JS in a CDP page target (matched by title substring)."""
+    sock = _cdp_connect(title_sub, timeout)
+    try:
+        sess = _CdpSession(sock)
+        sess.call('Runtime.enable')
+        res = sess.evaluate(expr)
+        return res.get('result', {}).get('value', json.dumps(res)[:200])
     finally:
         try:
             sock.close()
@@ -1952,41 +1969,134 @@ def _steam_audio_device_id():
         _audio_device_id = False
     return _audio_device_id or None
 
+_audio_store_ready = False  # window.__alttabAudioStore captured and usable
+_audio_capture_running = False
+
 def _ensure_audio_store():
-    """Locate SteamUI's audio-device store singleton (the object
-    carrying m_nSuppressVolumeOverlayRefCount) via the webpack
-    module cache and stash it on window.__alttabAudioStore.
-    Returns True when the store is reachable."""
-    expr = r"""(()=>{ try{
-      if(window.__alttabAudioStore) return 'ok';
-      if(!window.__wreq){
-        window.webpackChunksteamui.push([[987654321],{987654321:(m,e,r)=>{m.exports={probe:1};}},(r)=>{window.__wreq=r;}]);
-      }
-      const req=window.__wreq; if(!req) return 'no-req';
-      const KEY='m_nSuppressVolumeOverlayRefCount';
-      let foundId=null; const t0=Date.now();
-      for(const id of Object.keys(req.m)){
-        if(Date.now()-t0>9000) break;
-        try{ if(String(req.m[id]).includes(KEY)){ foundId=id; break; } }catch(e){}
-      }
-      if(!foundId) return 'no-module';
-      let exp; try{ exp=req(foundId); }catch(e){ return 'req-err'; }
-      const seen=new Set();
-      const scan=(o,d)=>{
-        if(!o||d<0) return false;
-        if(typeof o!=='object'&&typeof o!=='function') return false;
-        if(seen.has(o)) return false; seen.add(o);
-        try{ if(Object.prototype.hasOwnProperty.call(o,KEY)){ window.__alttabAudioStore=o; return true; } }catch(e){}
-        if(d>0){ try{ for(const k of Object.getOwnPropertyNames(o)){ let v; try{v=o[k];}catch(e){continue;} if(v&&(typeof v==='object'||typeof v==='function')&&scan(v,d-1)) return true; } }catch(e){} }
-        return false;
-      };
-      return scan(exp,4) ? 'ok' : 'no-store';
-    }catch(e){ return 'err '+String(e); } })()"""
+    """True once SteamUI's audio store has been captured (see
+    _capture_audio_store). Never blocks: while it is missing, it
+    only (re)starts the background capture."""
+    if not _audio_store_ready:
+        threading.Thread(target=_audio_store_boot, daemon=True).start()
+    return _audio_store_ready
+
+_AUDIO_STORE_KEY = 'm_nSuppressVolumeOverlayRefCount'
+
+def _capture_audio_store():
+    """Locate SteamUI's audio-device store singleton on the Vite
+    client and stash it on window.__alttabAudioStore.
+
+    Steam's ES modules cannot be enumerated like webpack's module
+    cache and the store is not exported, but every exported
+    function carries its whole module scope as a closure, readable
+    over CDP ([[Scopes]]). So: find the loaded ES module whose
+    source carries the store's unique field name, then scan that
+    module's scope for the object exposing the store's methods.
+    Worker thread only (never the Tk thread)."""
+    global _audio_store_ready
     try:
-        return _cdp_evaluate(expr, 'SharedJSContext', timeout=15) == 'ok'
+        sock = _cdp_connect('SharedJSContext', timeout=10)
     except Exception as e:
-        log('audio store locate failed:', e)
+        log('audio store capture failed:', e)
         return False
+    try:
+        sess = _CdpSession(sock)
+        sess.call('Runtime.enable')
+        res = sess.evaluate(
+            "window.__alttabAudioStore && typeof window.__alttabAudioStore.SuppressVolumeOverlay === 'function' ? 'have' : 'need'")
+        if res.get('result', {}).get('value') == 'have':
+            _audio_store_ready = True
+            return True
+        res = sess.evaluate("""(async()=>{
+          const urls = new Set();
+          for (const n of document.querySelectorAll('script[type=module][src], link[rel=modulepreload][href]')) {
+            const u = n.src || n.href;
+            if (u && u.includes('.js') && u.startsWith(location.origin)) urls.add(u);
+          }
+          const groups = [];
+          for (const u of urls) {
+            try {
+              const txt = await (await fetch(u)).text();
+              if (!txt.includes('%s')) continue;
+              const ns = await import(u);
+              const fns = Object.values(ns).filter(v => typeof v === 'function');
+              if (fns.length) groups.push({url: u, fns});
+            } catch (e) {}
+          }
+          window.__alttabModFns = groups;
+          return groups.length;
+        })()""" % _AUDIO_STORE_KEY)
+        n = res.get('result', {}).get('value')
+        if not isinstance(n, int) or n < 1:
+            log('audio store capture: no loaded ES module carries', _AUDIO_STORE_KEY)
+            return False
+        capture_fn = ('function(){ if (this && this.m_nSuppressVolumeOverlayRefCount !== undefined '
+                      '&& typeof this.SuppressVolumeOverlay === "function") { window.__alttabAudioStore = this; '
+                      'return "CAPTURED"; } return "no"; }')
+        for gi in range(n):
+            res = sess.evaluate('window.__alttabModFns[%d].fns[0]' % gi, by_value=False)
+            oid = (res.get('result') or {}).get('objectId')
+            if not oid:
+                continue
+            props = sess.call('Runtime.getProperties', {'objectId': oid, 'ownProperties': False})
+            scopes = next((p for p in props.get('internalProperties', [])
+                           if p.get('name') == '[[Scopes]]'), None)
+            if not scopes:
+                continue
+            sp = sess.call('Runtime.getProperties',
+                           {'objectId': scopes['value']['objectId'], 'ownProperties': True})
+            for entry in sp.get('result', []):
+                scope = entry.get('value') or {}
+                if scope.get('description') == 'Global' or not scope.get('objectId'):
+                    continue
+                vp = sess.call('Runtime.getProperties',
+                               {'objectId': scope['objectId'], 'ownProperties': True})
+                entries = vp.get('result', [])
+                # The store's minified name changes between Steam
+                # builds: try the current one first, then every
+                # object-valued binding by fingerprint.
+                entries.sort(key=lambda p: 0 if p.get('name') == 'tR' else 1)
+                probes = 0
+                for p in entries:
+                    v = p.get('value') or {}
+                    if v.get('type') != 'object' or not v.get('objectId'):
+                        continue
+                    if probes >= 400:
+                        break
+                    probes += 1
+                    r = sess.call('Runtime.callFunctionOn', {
+                        'objectId': v['objectId'],
+                        'functionDeclaration': capture_fn,
+                        'returnByValue': True})
+                    if (r.get('result') or {}).get('value') == 'CAPTURED':
+                        _audio_store_ready = True
+                        log('audio store captured (ES module group %d, var %s)' % (gi, p.get('name')))
+                        return True
+        log('audio store capture: store not found in any module scope')
+        return False
+    except Exception as e:
+        log('audio store capture failed:', e)
+        return False
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+def _audio_store_boot():
+    """Capture at startup, retrying a few times while the Steam UI
+    may still be loading. Idempotent: one capture at a time."""
+    global _audio_capture_running
+    if _audio_capture_running:
+        return
+    _audio_capture_running = True
+    try:
+        for _ in range(3):
+            if _audio_store_ready or _capture_audio_store():
+                return
+            time.sleep(10)
+    finally:
+        _audio_capture_running = False
 
 def suppress_volume_overlay():
     """Increment Steam's volume-overlay suppression refcount for
@@ -4420,9 +4530,10 @@ signal.signal(signal.SIGINT, cleanup)
 threading.Thread(target=evdev_supervisor, daemon=True).start()
 threading.Thread(target=touch_supervisor, daemon=True).start()
 threading.Thread(target=mru_thread, daemon=True).start()
-# Prime the SteamUI audio-store lookup in the background so the
-# first switcher session does not pay the webpack scan latency.
-threading.Thread(target=_ensure_audio_store, daemon=True).start()
+# Capture the SteamUI audio store in the background (module-scope
+# read over CDP, Vite client) so the first switcher session does not
+# pay for it.
+threading.Thread(target=_audio_store_boot, daemon=True).start()
 threading.Thread(target=_prime_net_store, daemon=True).start()
 mru_push(focused_app())
 log('daemon ready. FOCUSABLE_APPS =', focusable_apps())
