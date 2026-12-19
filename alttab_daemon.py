@@ -2220,13 +2220,14 @@ def refresh_volume(force=False):
 def apply_volume(pct, send=True):
     """Update the tracked volume and (unless send=False) send it
     to the audio server, throttled ~12/s. send=False is the
-    master-slider drag path: local-only while dragging
+    fallback for the master-slider drag when Steam's volume OSD
+    cannot be suppressed: local-only while dragging
     (refresh_volume must not clobber a local value ahead of the
-    server); on_canvas_release sends the final level once,
-    because live sends make Steam front its volume OSD over the
-    switcher mid-drag. Arrow steps and per-app sliders still
-    send live (discrete steps; per-app sends do not trigger the
-    device-volume OSD)."""
+    server), with on_canvas_release sending the final level once
+    -- live sends would make the OSD front over the switcher
+    mid-drag. With suppression active the drag sends live like
+    arrow steps and per-app sliders (per-app sends never trigger
+    the device-volume OSD)."""
     global volume_pct, volume_muted, _vol_last_send, _vol_last_pct, _vol_pending, _vol_remembered, _vol_read_ts
     pct = max(0, min(100, int(round(pct))))
     volume_pct = pct
@@ -3858,11 +3859,14 @@ def on_canvas_click(event):
             tx0, tx1, tcy = _slider_track
             if tx0 - 8 <= event.x <= tx1 + 8 and tcy - 28 <= event.y <= tcy + 28:
                 _vol_drag = True
-                # Local-only while dragging: a live send makes
-                # Steam front its volume OSD over the switcher
-                # mid-drag (focus steal -> slider unusable). The
-                # release handler sends once at the final level.
-                apply_volume((event.x - tx0) * 100 / (tx1 - tx0), send=False)
+                # Send live while dragging when the volume OSD is
+                # suppressed (no focus steal); if suppression is
+                # unavailable, stay local-only and let the release
+                # handler send once at the final level, because a
+                # live send makes Steam front its OSD over the
+                # switcher mid-drag (slider unusable).
+                apply_volume((event.x - tx0) * 100 / (tx1 - tx0),
+                             send=_suppress_active)
                 draw(session)
                 return
             return  # tap on the slider panel body: consumed
@@ -4078,9 +4082,10 @@ def on_canvas_motion(event):
         if _slider_track is None:
             return
         tx0, tx1, tcy = _slider_track
-        # Local-only during drag (see the click-start comment);
-        # on_canvas_release sends the final level once.
-        apply_volume((event.x - tx0) * 100 / (tx1 - tx0), send=False)
+        # Live send while the OSD is suppressed, local-only
+        # otherwise (see the click-start comment).
+        apply_volume((event.x - tx0) * 100 / (tx1 - tx0),
+                     send=_suppress_active)
         try:
             if not _update_slider_fast():
                 draw(session)
