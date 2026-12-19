@@ -4211,7 +4211,12 @@ def poll_events():
                 log('alt+tab pending cancelled (ESC)')
                 continue
             if name == 'TAB' and val == 1 and alt_down and session is None:
-                if _pending_tap_at is not None:
+                if focused_app() == '769':
+                    # Steam UI itself is front: a reflex Alt+Tab
+                    # here tangles its fronting. Ignore; switching
+                    # away from Steam UI works via its own menu.
+                    log('alt+tab ignored (Steam front)')
+                elif _pending_tap_at is not None:
                     # Second Tab inside the tolerance window: the
                     # user is cycling, build the switcher now.
                     _pending_tap_at = None
