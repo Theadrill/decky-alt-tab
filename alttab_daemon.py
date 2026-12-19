@@ -3046,7 +3046,7 @@ def draw_volume_slider(P):
         cv.create_line([(bcx - 10, bcy), (bcx + 10, bcy)], fill=P['text_title'], width=4)
         if glyph == '+':
             cv.create_line([(bcx, bcy - 10), (bcx, bcy + 10)], fill=P['text_title'], width=4)
-    tx0, tx1, th = x0 + 136, x1 - 160, 14
+    tx0, tx1, th = x0 + 148, x1 - 172, 14
     _slider_track = (tx0, tx1, cy)
     cv.create_rectangle(tx0, cy - th // 2, tx1, cy + th // 2, fill=P['card'], outline=P['card_edge'], width=2)
     pct = volume_pct or 0
@@ -3107,7 +3107,7 @@ def _draw_vol_row(P, i, y_top, x0, x1, kind, key, label, vol, muted, expandable)
     # air before the percent label (its thumb used to cover
     # the "1" of 100%).
     name_x = x0 + 122 if expandable else x0 + 80
-    tx0, tx1, th, r = x0 + 272, x1 - 186, VOL_TRACK_H, VOL_THUMB_R
+    tx0, tx1, th, r = x0 + 272, x1 - 200, VOL_TRACK_H, VOL_THUMB_R
     if full:
         _vol_tracks[(kind, key)] = (tx0, tx1, cy)
     cv.create_text(name_x, cy, text=fit_text(label, tx0 - name_x - 10, VOL_NAME_FONT),
@@ -3121,10 +3121,10 @@ def _draw_vol_row(P, i, y_top, x0, x1, kind, key, label, vol, muted, expandable)
                             fill=P['text_muted'] if muted else P['text_title'],
                             font=('Sans', 20, 'bold'), anchor='e', tag=rtag)
     # -/+ step buttons right of the track (tap steps 5%, hold repeats);
-    # the gap from the track end reserves the thumb radius so the
-    # thumb at 100% never lands on the - button.
-    minus = (x1 - 164, y_top + 8, x1 - 120, y_top + 60)
-    plus = (x1 - 116, y_top + 8, x1 - 72, y_top + 60)
+    # the gap from the track end reserves the thumb radius, and the
+    # gap after + keeps the percent label clear of the button.
+    minus = (x1 - 178, y_top + 8, x1 - 134, y_top + 60)
+    plus = (x1 - 130, y_top + 8, x1 - 86, y_top + 60)
     for rect, glyph in ((minus, '-'), (plus, '+')):
         bcx, bcy = (rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2
         br = 18
@@ -3155,10 +3155,10 @@ def _refresh_vol_vis():
         vis.add(i)
         cy = y_top + VOL_ROW_H // 2
         rows.append((x0 + 8, y_top, x1 - 8, y_top + VOL_ROW_H, kind, key))
-        tracks[(kind, key)] = (x0 + 272, x1 - 186, cy)
+        tracks[(kind, key)] = (x0 + 272, x1 - 200, cy)
         mutes[(kind, key)] = (x0 + 8, y_top + 8, x0 + 64, y_top + 60)
-        steps[(kind, key)] = ((x1 - 164, y_top + 8, x1 - 120, y_top + 60),
-                             (x1 - 116, y_top + 8, x1 - 72, y_top + 60))
+        steps[(kind, key)] = ((x1 - 178, y_top + 8, x1 - 134, y_top + 60),
+                             (x1 - 130, y_top + 8, x1 - 86, y_top + 60))
         if expandable:
             expands[key] = (x0 + 70, y_top + 8, x0 + 114, y_top + 60)
     for i in vis ^ _vol_vis:
