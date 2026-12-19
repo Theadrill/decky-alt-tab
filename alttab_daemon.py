@@ -3907,10 +3907,12 @@ def on_canvas_click(event):
                            'start_y': event.y, 'last_y': event.y,
                            'moved': False}
         return
-    if session.via_touch:
-        # Tap outside the panel cancels a touch-opened session.
-        log('touch outside panel -> cancel')
-        end_session(commit=False)
+    # Click/touch on the background (outside the panel, the
+    # rows and the footer bar handled above): cancel back to
+    # the app that was front when the session opened, whatever
+    # opened it (Alt+Tab held, Super sticky, or touch gesture).
+    log('click outside panel -> cancel')
+    end_session(commit=False)
 
 def on_canvas_motion(event):
     global _bt_scroll, _vol_scroll, _wifi_scroll
