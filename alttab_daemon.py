@@ -3120,19 +3120,19 @@ def _draw_vol_row(P, i, y_top, x0, x1, kind, key, label, vol, muted, expandable)
     pct_id = cv.create_text(x1 - 16, cy, text='%d%%' % int(round(vol * 100)),
                             fill=P['text_muted'] if muted else P['text_title'],
                             font=('Sans', 20, 'bold'), anchor='e', tag=rtag)
-    # -/+ step buttons right of the track (tap steps 5%, hold repeats);
-    # the gap from the track end reserves the thumb radius, and the
-    # gap after + keeps the percent label clear of the button.
-    minus = (x1 - 178, y_top + 8, x1 - 134, y_top + 60)
-    plus = (x1 - 130, y_top + 8, x1 - 86, y_top + 60)
+    # -/+ step buttons right of the track (tap steps 5%, hold repeats),
+    # sized to the Material 48x48dp touch minimum with 8px gaps (thumb
+    # radius reserved at the track end, percent label clear of +).
+    minus = (x1 - 178, y_top + 6, x1 - 130, y_top + 62)
+    plus = (x1 - 122, y_top + 6, x1 - 74, y_top + 62)
     for rect, glyph in ((minus, '-'), (plus, '+')):
         bcx, bcy = (rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2
-        br = 18
+        br = 20
         cv.create_oval(bcx - br, bcy - br, bcx + br, bcy + br,
                        fill=P['card'], outline=P['card_edge'], width=2, tag=rtag)
-        cv.create_line([(bcx - 8, bcy), (bcx + 8, bcy)], fill=P['text_title'], width=3, tag=rtag)
+        cv.create_line([(bcx - 9, bcy), (bcx + 9, bcy)], fill=P['text_title'], width=3, tag=rtag)
         if glyph == '+':
-            cv.create_line([(bcx, bcy - 8), (bcx, bcy + 8)], fill=P['text_title'], width=3, tag=rtag)
+            cv.create_line([(bcx, bcy - 9), (bcx, bcy + 9)], fill=P['text_title'], width=3, tag=rtag)
     if full:
         _vol_steps[(kind, key)] = (minus, plus)
     _vol_row_items[(kind, key)] = (fill_id, thumb_id, pct_id)
@@ -3157,8 +3157,8 @@ def _refresh_vol_vis():
         rows.append((x0 + 8, y_top, x1 - 8, y_top + VOL_ROW_H, kind, key))
         tracks[(kind, key)] = (x0 + 272, x1 - 200, cy)
         mutes[(kind, key)] = (x0 + 8, y_top + 8, x0 + 64, y_top + 60)
-        steps[(kind, key)] = ((x1 - 178, y_top + 8, x1 - 134, y_top + 60),
-                             (x1 - 130, y_top + 8, x1 - 86, y_top + 60))
+        steps[(kind, key)] = ((x1 - 178, y_top + 6, x1 - 130, y_top + 62),
+                             (x1 - 122, y_top + 6, x1 - 74, y_top + 62))
         if expandable:
             expands[key] = (x0 + 70, y_top + 8, x0 + 114, y_top + 60)
     for i in vis ^ _vol_vis:
