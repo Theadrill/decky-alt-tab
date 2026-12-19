@@ -61,6 +61,15 @@ LANG = 'pt' if os.environ.get('ALTTAB_LANG', 'en').lower().startswith('pt') else
 # and full-height, 10px apart, with 28px screen-edge margins.
 FOOTER = os.environ.get('ALTTAB_FOOTER', '1') == '1'
 FOOTER_H = 64
+# Re-fronting a stolen switcher session (Steam took the front)
+# is DISABLED by default (ALTTAB_REFRONT=1 re-enables): forcing
+# our fake app back to the front every second fought Steam's own
+# fronting (launches, toasts) in a strobe loop that froze the UI.
+# Code kept intact for the one fall-back case (volume OSD steal
+# if OSD suppression ever breaks). With it off, a persistent
+# steal silently closes the session instead (see mru_thread) --
+# no baselayer writes at all on give-up.
+REFRONT_ENABLED = os.environ.get('ALTTAB_REFRONT', '0') == '1'
 # Built-in color theme for the switcher window only: 'steam'
 # follows the Steam/CSS-Loader palette sampled over CDP (default);
 # a preset name selects a built-in palette. THEME_OVERRIDE decides
@@ -833,7 +842,7 @@ def mru_snapshot():
         return list(mru)
 
 def mru_thread():
-    global _focus_stolen, _vol_drag
+    global _focus_stolen, _vol_drag, _steal_giveup
     last = None
     stolen_since = None
     while True:
@@ -862,9 +871,18 @@ def mru_thread():
                 if _vol_drag:
                     _vol_drag = False
                     log('volume drag interrupted by focus steal')
-                else:
+                elif REFRONT_ENABLED:
                     log('re-fronting switcher after steal by', cur)
                     set_baselayer([APPID] + [a for a in session.saved if a != APPID])
+                elif not _steal_giveup:
+                    # Re-fronting disabled: do not fight whoever
+                    # took the front. Ask the Tk thread to close
+                    # the session silently (no baselayer writes, so
+                    # whoever is front stays front) so it cannot
+                    # linger as a hidden zombie holding the
+                    # volume-OSD suppression refcount.
+                    _steal_giveup = True
+                    log('steal persists, re-front disabled: closing session silently')
                 stolen_since = now
         else:
             _focus_stolen = False
@@ -1381,7 +1399,11 @@ class Session:
         suppress_volume_overlay()
         self.sticky = sticky
         self.via_touch = via_touch
-        self.saved = read_cardinal_root('GAMESCOPECTRL_BASELAYER_APPID')
+        # Exclude our own fake app: if a previous session left it
+        # in the baselayer, 'saved' must still be the real apps'
+        # order, or a later cancel/commit restores a stale order
+        # with 777001 in front and Steam's own fronting gets tangled.
+        self.saved = [a for a in read_cardinal_root('GAMESCOPECTRL_BASELAYER_APPID') if a != APPID]
         self.current = focused_app()
         hist = mru_snapshot()
         # Fixed order (gamescope focusable order) — positions never move
@@ -1424,6 +1446,7 @@ class Session:
         else:
             self.sel = 0
         self.palette = fetch_theme_palette()
+        self._opened_at = time.time()
         self.scroll = 0
         _ensure_sel_visible(self)
         # Paint BEFORE flipping the baselayer: gamescope may present
@@ -1468,6 +1491,8 @@ _vol_remembered = None  # last non-zero level, restored on unmute
 _audio_device_id = None  # Steam Audio API output device id (cached)
 _suppress_active = False  # we incremented Steam's volume-overlay suppression refcount
 _focus_stolen = False  # Steam took the front while a session is open (volume OSD)
+_steal_giveup = False  # mru_thread -> poll_events: silent-close request after steal
+_pending_tap_at = None  # Alt+Tab tolerance: first Tab press awaiting hold/release decision
 bt_open = False
 _bt_panel = None  # (x0, y0, x1, y1) of the bluetooth list panel
 _bt_cache = None  # (devices, powered) from read_bluetooth()
@@ -3515,6 +3540,24 @@ def draw(sess):
         draw_cal_panel(P)
     root.update_idletasks()
 
+def _direct_commit_prev(dt_ms):
+    """Quick Alt+Tab (released inside the tolerance window):
+    commit straight to the previous app without ever building
+    or showing the switcher session."""
+    cur = focused_app()
+    hist = mru_snapshot()
+    prev = next((a for a in hist if a != cur and a != APPID), None)
+    if prev is None:
+        prev = next((a for a in focusable_apps() if a != cur and a != APPID), None)
+    if prev is None:
+        log('alt+tab QUICK dt=%.0fms: no previous app, nothing to commit' % dt_ms)
+        return
+    saved = [a for a in read_cardinal_root('GAMESCOPECTRL_BASELAYER_APPID') if a != APPID]
+    set_baselayer([prev] + [a for a in saved if a != prev])
+    mru_push(prev)
+    log('alt+tab QUICK dt=%.0fms sel=%s' % (dt_ms, prev))
+    log('commit ->', prev)
+
 def end_session(commit):
     global session, volume_open, _vol_drag, bt_open, _footer_pressed, _press_info, _vol_popup_group, _vol_scroll, _vol_drag_app, wifi_open, _wifi_scroll, cal_open
     if session is None:
@@ -4021,7 +4064,7 @@ cv.bind('<Button-4>', on_canvas_wheel)
 cv.bind('<Button-5>', on_canvas_wheel)
 
 def poll_events():
-    global session, alt_down, shift_down, meta_down_at, meta_other, _footer_stamp, volume_open, _focus_stolen, bt_open, _vol_popup_group, _vol_scroll, wifi_open, cal_open
+    global session, alt_down, shift_down, meta_down_at, meta_other, _footer_stamp, volume_open, _focus_stolen, bt_open, _vol_popup_group, _vol_scroll, wifi_open, cal_open, _steal_giveup, _pending_tap_at
     try:
         while True:
             devname, name, val = ev_queue.get_nowait()
@@ -4064,7 +4107,14 @@ def poll_events():
                     alt_devices.discard(devname)
                 alt_down = bool(alt_devices)
                 if val == 0 and not alt_down and session is not None and not session.sticky and not _focus_stolen:
+                    log('alt+tab NORMAL dt=%.0fms sel=%s' % (
+                        (time.time() - session._opened_at) * 1000,
+                        session.apps[session.sel] if session.apps else None))
                     end_session(commit=True)
+                elif val == 0 and not alt_down and _pending_tap_at is not None:
+                    _dt = (time.time() - _pending_tap_at) * 1000
+                    _pending_tap_at = None
+                    _direct_commit_prev(_dt)
                 continue
             if name in ('LSHIFT', 'RSHIFT'):
                 if val == 1:
@@ -4156,10 +4206,47 @@ def poll_events():
             # --- start Alt+Tab session on first Tab while Alt held ---
             # The opening Tab press only opens; Session already selected
             # the previous app. Further Tab presses cycle.
+            if name == 'ESC' and val == 1 and _pending_tap_at is not None and session is None:
+                _pending_tap_at = None
+                log('alt+tab pending cancelled (ESC)')
+                continue
             if name == 'TAB' and val == 1 and alt_down and session is None:
-                session = Session(sticky=False)
+                if _pending_tap_at is not None:
+                    # Second Tab inside the tolerance window: the
+                    # user is cycling, build the switcher now.
+                    _pending_tap_at = None
+                    session = Session(sticky=False)
+                    if session.apps:
+                        session.sel = (session.sel + (-1 if shift_down else 1)) % len(session.apps)
+                        _ensure_sel_visible(session)
+                        draw(session)
+                else:
+                    # Tolerance window: do not build the session
+                    # (captures/CDP) unless Alt stays held 120ms.
+                    # A quicker release commits direct (see LALT
+                    # handler via _direct_commit_prev).
+                    _pending_tap_at = time.time()
     except queue.Empty:
         pass
+    # Silent give-up after a persistent focus steal (see
+    # mru_thread): close on this (Tk) thread without touching
+    # the baselayer -- whoever took the front stays front.
+    if _steal_giveup and session is not None:
+        _steal_giveup = False
+        _focus_stolen = False
+        flush_volume()
+        unsuppress_volume_overlay()
+        volume_open = False
+        _vol_drag = False
+        log('session silently closed after steal (baselayer untouched)')
+        session = None
+    # Alt+Tab tolerance: Alt still held 120ms after the first
+    # Tab press -> build the full (sync) session now. Released
+    # sooner -> LALT-release handler commits direct.
+    if _pending_tap_at is not None and session is None and alt_down \
+            and time.time() - _pending_tap_at >= 0.12:
+        _pending_tap_at = None
+        session = Session(sticky=False)
     # Keep the info footer fresh while a session stays open (the
     # clock/battery otherwise only update on navigation redraws).
     if session is not None and FOOTER and session.apps:
