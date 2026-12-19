@@ -1600,9 +1600,7 @@ _bt_rows = []  # (x0, y0, x1, y1, addr, connected) touch targets, set by draw
 _bt_pending = {}  # addr -> 'connect'/'disconnect' while bluetoothctl runs
 _bt_done = queue.Queue()  # (addr, action, detail) worker -> poll_events
 _footer_pressed = None  # footer widget currently being touched (press feedback)
-_haptic_dev = None
-_haptic_eid = None
-_haptic_tried = False
+_haptic_index = None  # Steam Input controller index (cached)
 _slider_panel = None
 _slider_mute = None
 _slider_track = None  # (track_x0, track_x1, center_y)
@@ -2872,37 +2870,26 @@ def _drain_wifi():
     return changed
 
 def haptic_pulse():
-    """Short rumble pulse for touch feedback on footer widgets.
-    Uses the Steam Input virtual pad's FF_RUMBLE effect (the
-    same path SDL rumble takes to the physical motors)."""
-    global _haptic_dev, _haptic_eid, _haptic_tried
-    try:
-        if _haptic_dev is None:
-            if _haptic_tried:
-                return
-            _haptic_tried = True
-            from evdev.ff import Effect, EffectType, Rumble, Replay, Trigger
-            for p in sorted(glob.glob('/dev/input/event[0-9]*')):
-                try:
-                    d = InputDevice(p)
-                    if ecodes.FF_RUMBLE in d.capabilities().get(ecodes.EV_FF, []):
-                        et = EffectType()
-                        et.ff_rumble_effect = Rumble(strong_magnitude=0xC000, weak_magnitude=0xC000)
-                        _haptic_eid = d.upload_effect(
-                            Effect(ecodes.FF_RUMBLE, -1, 0, Trigger(0, 0),
-                                   Replay(length=70, delay=0), et))
-                        _haptic_dev = d
-                        log('haptic ready, effect', _haptic_eid)
-                        break
-                    d.close()
-                except Exception:
-                    continue
-            if _haptic_dev is None:
-                return
-        _haptic_dev.write(ecodes.EV_FF, _haptic_eid, 1)
-    except Exception:
-        _haptic_dev = None
-        _haptic_tried = False
+    """Short rumble pulse for UI touch feedback. Drives the Deck's
+    motors through Steam Input's own haptic API: the evdev FF path
+    on the virtual pad accepts the effect but never reaches them.
+    Fired in a worker so a wedged webhelper can never block the UI."""
+    def worker():
+        global _haptic_index
+        try:
+            if _haptic_index is None:
+                raw = _cdp_evaluate(
+                    "(()=>{const cs=window.ControllerStore;let i=15;"
+                    "try{const l=cs?cs.GetControllers():[];"
+                    "const c=l.find(c=>c.eControllerType===4)||l[0];"
+                    "if(c)i=c.nControllerIndex;}catch(e){}return i;})()",
+                    'SharedJSContext', timeout=2)
+                _haptic_index = int(raw)
+            _cdp_evaluate('SteamClient.Input.TriggerSimpleHapticEvent(%d, 2, 6, 2, 0)' % _haptic_index,
+                          'SharedJSContext', timeout=2)
+        except Exception:
+            _haptic_index = None
+    threading.Thread(target=worker, daemon=True).start()
 
 _FOOTER_BUTTONS = ('date', 'volume', 'bluetooth', 'wifi')
 
