@@ -1637,7 +1637,7 @@ _slider_minus = None  # master strip - button rect
 _slider_plus = None  # master strip + button rect
 _vol_back = None  # popup header back-button rect
 _vol_close = None  # popup header X rect
-_vol_menu_w = 680
+_vol_menu_w = 800
 _app_last_send = 0.0
 _app_last_pct = None
 _app_mute_memory = {}  # (kind,key) -> last non-zero fraction
@@ -2961,7 +2961,7 @@ def draw_volume_slider(P):
     global _vol_popup_group, _vol_scroll, _vol_content_h, _vol_view_h, _vol_thumb, _vol_view, _vol_vis, _vol_row_defs, _vol_rows, _vol_tracks, _vol_row_items, _vol_mutes, _vol_expands, _vol_steps, _vol_back, _vol_close
     refresh_volume()
     _ensure_apps_poll()
-    W = 680
+    W = 800
     ROW_H = VOL_ROW_H
     MAX_VIEW_ROWS = 5
     x0 = (1280 - W) // 2
