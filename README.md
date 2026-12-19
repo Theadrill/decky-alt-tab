@@ -125,11 +125,12 @@ changes.
   back, during the drag the percentage updates visually but the
   loudness only changes on release, after which Steam's OSD may
   flash briefly before focus returns to the switcher (the session
-  and panel stay alive underneath). The master strip has no −/+
-  step buttons (each tap would cycle cover/uncover for a single
-  step); arrow keys still step live in discrete increments, and the
-  per-app sliders still apply live (they don't trigger Steam's
-  device-volume OSD).
+  and panel stay alive underneath). The master strip and every
+  app/stream row have −/+ step buttons: a tap steps once and
+  holding repeats; steps send live when suppression is active
+  (single send on release otherwise). Arrow keys still step live
+  in discrete increments, and the per-app sliders still apply live
+  (they don't trigger Steam's device-volume OSD).
 
 ## Roadmap
 
