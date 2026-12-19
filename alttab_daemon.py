@@ -3107,7 +3107,7 @@ def _draw_vol_row(P, i, y_top, x0, x1, kind, key, label, vol, muted, expandable)
     # air before the percent label (its thumb used to cover
     # the "1" of 100%).
     name_x = x0 + 122 if expandable else x0 + 80
-    tx0, tx1, th, r = x0 + 272, x1 - 168, VOL_TRACK_H, VOL_THUMB_R
+    tx0, tx1, th, r = x0 + 272, x1 - 186, VOL_TRACK_H, VOL_THUMB_R
     if full:
         _vol_tracks[(kind, key)] = (tx0, tx1, cy)
     cv.create_text(name_x, cy, text=fit_text(label, tx0 - name_x - 10, VOL_NAME_FONT),
@@ -3120,9 +3120,11 @@ def _draw_vol_row(P, i, y_top, x0, x1, kind, key, label, vol, muted, expandable)
     pct_id = cv.create_text(x1 - 16, cy, text='%d%%' % int(round(vol * 100)),
                             fill=P['text_muted'] if muted else P['text_title'],
                             font=('Sans', 20, 'bold'), anchor='e', tag=rtag)
-    # -/+ step buttons right of the track (tap steps 5%, hold repeats).
-    minus = (x1 - 162, y_top + 8, x1 - 118, y_top + 60)
-    plus = (x1 - 114, y_top + 8, x1 - 70, y_top + 60)
+    # -/+ step buttons right of the track (tap steps 5%, hold repeats);
+    # the gap from the track end reserves the thumb radius so the
+    # thumb at 100% never lands on the - button.
+    minus = (x1 - 164, y_top + 8, x1 - 120, y_top + 60)
+    plus = (x1 - 116, y_top + 8, x1 - 72, y_top + 60)
     for rect, glyph in ((minus, '-'), (plus, '+')):
         bcx, bcy = (rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2
         br = 18
@@ -3153,10 +3155,10 @@ def _refresh_vol_vis():
         vis.add(i)
         cy = y_top + VOL_ROW_H // 2
         rows.append((x0 + 8, y_top, x1 - 8, y_top + VOL_ROW_H, kind, key))
-        tracks[(kind, key)] = (x0 + 272, x1 - 168, cy)
+        tracks[(kind, key)] = (x0 + 272, x1 - 186, cy)
         mutes[(kind, key)] = (x0 + 8, y_top + 8, x0 + 64, y_top + 60)
-        steps[(kind, key)] = ((x1 - 162, y_top + 8, x1 - 118, y_top + 60),
-                             (x1 - 114, y_top + 8, x1 - 70, y_top + 60))
+        steps[(kind, key)] = ((x1 - 164, y_top + 8, x1 - 120, y_top + 60),
+                             (x1 - 116, y_top + 8, x1 - 72, y_top + 60))
         if expandable:
             expands[key] = (x0 + 70, y_top + 8, x0 + 114, y_top + 60)
     for i in vis ^ _vol_vis:
