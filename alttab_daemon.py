@@ -3546,7 +3546,7 @@ def _direct_commit_prev(dt_ms):
     or showing the switcher session."""
     cur = focused_app()
     hist = mru_snapshot()
-    prev = next((a for a in hist if a != cur and a != APPID), None)
+    prev = next((a for a in hist if a != cur and a != APPID and a != '769'), None)
     if prev is None:
         prev = next((a for a in focusable_apps() if a != cur and a != APPID), None)
     if prev is None:
