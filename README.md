@@ -113,6 +113,20 @@ changes.
   client's local CDP endpoint (an internal API). If Valve changes it
   in a Steam update, those gestures may stop working; Alt+Tab and the
   switcher gestures are unaffected.
+- The master volume slider applies the new level only when the drag
+  ends (finger/button release), not live during the drag. This is a
+  deliberate usability choice: a live send makes Steam front its
+  native volume OSD over the switcher mid-drag — gamescope has no
+  layer above the focused app for third-party windows, so the OSD
+  covers the slider and steals focus, making the drag impossible to
+  manipulate. Tradeoff: during the drag the percentage updates
+  visually but the loudness only changes on release, after which
+  Steam's OSD may flash briefly before focus returns to the switcher
+  (the session and panel stay alive underneath). For the same
+  reason the master strip has no −/+ step buttons (each tap would
+  cycle cover/uncover for a single step); arrow keys still step
+  live in discrete increments, and the per-app sliders still apply
+  live (they don't trigger Steam's device-volume OSD).
 
 ## Roadmap
 

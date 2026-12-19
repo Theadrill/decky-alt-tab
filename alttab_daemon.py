@@ -841,12 +841,42 @@ def mru_snapshot():
     with mru_lock:
         return list(mru)
 
+def _volume_panel_active():
+    """True while the user is adjusting volume (panel open, a
+    master drag, or a per-app drag inside the popup). Steam's
+    volume OSD covering us is expected then, not a steal to
+    give up or fight: the session must survive underneath so
+    adjustment (audible via the live sends) can continue.
+    Globals are defined further down; resolved at call time."""
+    return bool(volume_open or _vol_drag or _vol_drag_app is not None)
+
+def _refight_switcher():
+    """Write our fake app back to the front of the baselayer.
+    Captures the session first: the Tk thread may end it at any
+    moment, and a stale/no session must never be re-fronted.
+    Returns True if the write happened."""
+    sess = session
+    if sess is None:
+        return False
+    set_baselayer([APPID] + [a for a in sess.saved if a != APPID])
+    return True
+
 def mru_thread():
     global _focus_stolen, _vol_drag, _steal_giveup
     last = None
     stolen_since = None
+    hold_logged = False
+    refight_done = False
+    was_volume_active = False
     while True:
         cur = focused_app()
+        # A fresh volume-panel opening starts a new touch
+        # episode: allow one re-front again (see below).
+        _vol_now = _volume_panel_active()
+        if _vol_now and not was_volume_active:
+            refight_done = False
+            hold_logged = False
+        was_volume_active = _vol_now
         if cur and cur != last:
             if cur != APPID:
                 mru_push(cur)
@@ -871,9 +901,31 @@ def mru_thread():
                 if _vol_drag:
                     _vol_drag = False
                     log('volume drag interrupted by focus steal')
+                elif _volume_panel_active():
+                    # Adjusting volume under Steam's OSD: every
+                    # send re-triggers it, so it may cover us for
+                    # the whole adjustment. Keep the session (and
+                    # panel) alive underneath instead of the
+                    # silent give-up below; the user exits via
+                    # Esc/arrows, which poll_events lets through
+                    # while stolen (see the session-keys guard).
+                    # One exception: a steal by the app UNDERNEATH
+                    # (not Steam) happens right on the touch tap
+                    # that opens the panel, before any send. That
+                    # one is ours to take back — once per touch
+                    # episode, never in a loop (the Dec-16 strobe
+                    # came from re-fronting on a poll loop; a
+                    # single write per episode cannot strobe).
+                    if cur not in ('769', '413091') and not refight_done:
+                        if _refight_switcher():
+                            log('re-fronting switcher after steal by', cur, '(volume panel open)')
+                            refight_done = True
+                    elif not hold_logged:
+                        log('steal persists, volume panel open: keeping session')
+                        hold_logged = True
                 elif REFRONT_ENABLED:
                     log('re-fronting switcher after steal by', cur)
-                    set_baselayer([APPID] + [a for a in session.saved if a != APPID])
+                    _refight_switcher()
                 elif not _steal_giveup:
                     # Re-fronting disabled: do not fight whoever
                     # took the front. Ask the Tk thread to close
@@ -887,6 +939,8 @@ def mru_thread():
         else:
             _focus_stolen = False
             stolen_since = None
+            hold_logged = False
+            refight_done = False
         time.sleep(0.25)
 
 # ---------------- Tk window ----------------
@@ -1506,8 +1560,6 @@ _haptic_eid = None
 _haptic_tried = False
 _slider_panel = None
 _slider_mute = None
-_slider_minus = None
-_slider_plus = None
 _slider_track = None  # (track_x0, track_x1, center_y)
 _slider_fill = None  # item ids for the fast drag path (no redraw)
 _slider_thumb = None
@@ -2028,14 +2080,15 @@ def refresh_volume(force=False):
     return volume_pct
 
 def apply_volume(pct, send=True):
-    """Update the tracked volume and send it to the audio server
-    (throttled ~12/s), so the user hears the level change while
-    dragging. Steam's native volume OSD may overlay the screen
-    on external changes, but it does not take our baselayer
-    focus — the session survives underneath and reappears when
-    the OSD fades (mru_thread re-fronts us if focus is stolen).
-    send=False exists for local-only updates; refresh_volume
-    must not clobber a local value that is ahead of the server."""
+    """Update the tracked volume and (unless send=False) send it
+    to the audio server, throttled ~12/s. send=False is the
+    master-slider drag path: local-only while dragging
+    (refresh_volume must not clobber a local value ahead of the
+    server); on_canvas_release sends the final level once,
+    because live sends make Steam front its volume OSD over the
+    switcher mid-drag. Arrow steps and per-app sliders still
+    send live (discrete steps; per-app sends do not trigger the
+    device-volume OSD)."""
     global volume_pct, volume_muted, _vol_last_send, _vol_last_pct, _vol_pending, _vol_remembered, _vol_read_ts
     pct = max(0, min(100, int(round(pct))))
     volume_pct = pct
@@ -2680,10 +2733,10 @@ def draw_volume_slider(P):
     arrow (multi-stream apps), slider and percent; tapping the
     arrow swaps the list for that app's individual streams
     (popup with back/X in its header) — and the master slider
-    at the bottom (mute, -/+ steppers, draggable track). The
+    at the bottom (mute icon, draggable track; sends on release). The
     app list height is capped and scrolls. All targets are
     touch-sized (56px)."""
-    global _slider_panel, _slider_mute, _slider_minus, _slider_plus, _slider_track, _slider_fill, _slider_thumb, _slider_label, _slider_geom, _slider_label_colors
+    global _slider_panel, _slider_mute, _slider_track, _slider_fill, _slider_thumb, _slider_label, _slider_geom, _slider_label_colors
     global _vol_popup_group, _vol_scroll, _vol_content_h, _vol_view_h, _vol_thumb, _vol_view, _vol_vis, _vol_row_defs, _vol_rows, _vol_tracks, _vol_row_items, _vol_mutes, _vol_expands, _vol_back, _vol_close
     refresh_volume()
     _ensure_apps_poll()
@@ -2757,17 +2810,11 @@ def draw_volume_slider(P):
     _slider_mute = (x0 + 8, my0 + 8, x0 + 64, y1 - 8)
     draw_placeholder_volume(x0 + 36, cy, P['text_muted'] if volume_muted else P['text_name'],
                             volume_muted, volume_pct)
-    _slider_minus = (x0 + 72, my0 + 8, x0 + 128, y1 - 8)
-    _slider_plus = (x1 - 152, my0 + 8, x1 - 96, y1 - 8)
-    for rect, glyph in ((_slider_minus, '-'), (_slider_plus, '+')):
-        bcx, bcy = (rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2
-        br = 22
-        cv.create_oval(bcx - br, bcy - br, bcx + br, bcy + br,
-                       fill=P['card'], outline=P['card_edge'], width=2)
-        cv.create_line([(bcx - 10, bcy), (bcx + 10, bcy)], fill=P['text_title'], width=4)
-        if glyph == '+':
-            cv.create_line([(bcx, bcy - 10), (bcx, bcy + 10)], fill=P['text_title'], width=4)
-    tx0, tx1, th = x0 + 136, x1 - 160, 14
+    # No +/- step buttons on the master strip (by design): each
+    # tap would send once and let Steam's OSD front over the
+    # switcher, flashing cover/uncover per tap. The slider only
+    # (sends on release), plus arrow-key steps, is the master UX.
+    tx0, tx1, th = x0 + 72, x1 - 96, 14
     _slider_track = (tx0, tx1, cy)
     cv.create_rectangle(tx0, cy - th // 2, tx1, cy + th // 2, fill=P['card'], outline=P['card_edge'], width=2)
     pct = volume_pct or 0
@@ -3545,17 +3592,24 @@ def _direct_commit_prev(dt_ms):
     commit straight to the previous app without ever building
     or showing the switcher session."""
     cur = focused_app()
-    hist = mru_snapshot()
-    prev = next((a for a in hist if a != cur and a != APPID and a != '769'), None)
+    # Live apps only (focusable_apps excludes our fake window and
+    # the Steam UI). The MRU stack is never pruned, so a closed
+    # app lingers in it as "previous" — committing to its dead
+    # appid made the quick tap silently do nothing. Validate
+    # against the live list, and if no live previous exists, fall
+    # back to the next live app: a quick tap must always switch
+    # when at least two apps are alive.
+    live = focusable_apps()
+    live_set = set(live)
+    prev = next((a for a in mru_snapshot() if a != cur and a in live_set), None)
     if prev is None:
-        prev = next((a for a in focusable_apps() if a != cur and a != APPID), None)
+        prev = next((a for a in live if a != cur), None)
     if prev is None:
-        log('alt+tab QUICK dt=%.0fms: no previous app, nothing to commit' % dt_ms)
+        log('alt+tab quick: no other live app, nothing to commit')
         return
     saved = [a for a in read_cardinal_root('GAMESCOPECTRL_BASELAYER_APPID') if a != APPID]
     set_baselayer([prev] + [a for a in saved if a != prev])
     mru_push(prev)
-    log('alt+tab QUICK dt=%.0fms sel=%s' % (dt_ms, prev))
     log('commit ->', prev)
 
 def end_session(commit):
@@ -3645,19 +3699,14 @@ def on_canvas_click(event):
                 toggle_volume_mute()
                 draw(session)
                 return
-            for rect, delta in ((_slider_minus, -5), (_slider_plus, 5)):
-                rx0, ry0, rx1, ry1 = rect
-                if rx0 <= event.x <= rx1 and ry0 <= event.y <= ry1:
-                    refresh_volume(force=True)
-                    if volume_pct is not None:
-                        apply_volume(volume_pct + delta)
-                        log('volume step ->', volume_pct, '% (pending)')
-                        draw(session)
-                    return
             tx0, tx1, tcy = _slider_track
             if tx0 - 8 <= event.x <= tx1 + 8 and tcy - 28 <= event.y <= tcy + 28:
                 _vol_drag = True
-                apply_volume((event.x - tx0) * 100 / (tx1 - tx0))
+                # Local-only while dragging: a live send makes
+                # Steam front its volume OSD over the switcher
+                # mid-drag (focus steal -> slider unusable). The
+                # release handler sends once at the final level.
+                apply_volume((event.x - tx0) * 100 / (tx1 - tx0), send=False)
                 draw(session)
                 return
             return  # tap on the slider panel body: consumed
@@ -3871,7 +3920,9 @@ def on_canvas_motion(event):
         if _slider_track is None:
             return
         tx0, tx1, tcy = _slider_track
-        apply_volume((event.x - tx0) * 100 / (tx1 - tx0))
+        # Local-only during drag (see the click-start comment);
+        # on_canvas_release sends the final level once.
+        apply_volume((event.x - tx0) * 100 / (tx1 - tx0), send=False)
         try:
             if not _update_slider_fast():
                 draw(session)
@@ -3989,8 +4040,12 @@ def on_canvas_release(event):
         if volume_pct is not None and volume_pct != _vol_last_pct:
             _send_volume(volume_pct, volume_muted)
             _vol_last_pct = volume_pct
-            _vol_pending = False
             log('volume slider released at', volume_pct, '%')
+        # Drag over either way: if the level ended back where it
+        # started, local == server and nothing is pending — clear
+        # it here so flush_volume does not re-send the same level
+        # (and re-trigger the OSD) when the panel later closes.
+        _vol_pending = False
         if session is not None:
             try:
                 if not _update_slider_fast():
@@ -4107,13 +4162,15 @@ def poll_events():
                     alt_devices.discard(devname)
                 alt_down = bool(alt_devices)
                 if val == 0 and not alt_down and session is not None and not session.sticky and not _focus_stolen:
-                    log('alt+tab NORMAL dt=%.0fms sel=%s' % (
-                        (time.time() - session._opened_at) * 1000,
-                        session.apps[session.sel] if session.apps else None))
+                    # Tap duration = first Tab press -> Alt release:
+                    # the exact quantity the tolerance window uses.
+                    _t0 = getattr(session, '_tab_at', None) or session._opened_at
+                    log('alt+tab tap %.0fms' % ((time.time() - _t0) * 1000))
                     end_session(commit=True)
                 elif val == 0 and not alt_down and _pending_tap_at is not None:
                     _dt = (time.time() - _pending_tap_at) * 1000
                     _pending_tap_at = None
+                    log('alt+tab tap %.0fms' % _dt)
                     _direct_commit_prev(_dt)
                 continue
             if name in ('LSHIFT', 'RSHIFT'):
@@ -4141,8 +4198,15 @@ def poll_events():
                 if _focus_stolen:
                     # Switcher is hidden behind Steam's OSD right
                     # now: ignore session keys instead of letting
-                    # a blind Enter/Esc/Tab close or cycle it.
-                    continue
+                    # a blind Enter/Tab close or cycle it. Two
+                    # exceptions, both aimed at the volume panel
+                    # the user opened on purpose: the arrows keep
+                    # adjusting (live sends give audible feedback
+                    # even under the OSD) and Esc keeps its layered
+                    # exit. Handlers below are reused unchanged.
+                    if not (name == 'ESC' or (_volume_panel_active()
+                            and name in ('LEFT', 'RIGHT', 'UP', 'DOWN'))):
+                        continue
                 if volume_open and name in ('LEFT', 'RIGHT', 'UP', 'DOWN'):
                     refresh_volume(force=True)
                     if volume_pct is not None:
@@ -4219,8 +4283,10 @@ def poll_events():
                 elif _pending_tap_at is not None:
                     # Second Tab inside the tolerance window: the
                     # user is cycling, build the switcher now.
+                    _tab0 = _pending_tap_at
                     _pending_tap_at = None
                     session = Session(sticky=False)
+                    session._tab_at = _tab0
                     if session.apps:
                         session.sel = (session.sel + (-1 if shift_down else 1)) % len(session.apps)
                         _ensure_sel_visible(session)
@@ -4250,8 +4316,10 @@ def poll_events():
     # sooner -> LALT-release handler commits direct.
     if _pending_tap_at is not None and session is None and alt_down \
             and time.time() - _pending_tap_at >= 0.12:
+        _tab0 = _pending_tap_at
         _pending_tap_at = None
         session = Session(sticky=False)
+        session._tab_at = _tab0
     # Keep the info footer fresh while a session stays open (the
     # clock/battery otherwise only update on navigation redraws).
     if session is not None and FOOTER and session.apps:
