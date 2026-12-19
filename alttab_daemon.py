@@ -1630,6 +1630,11 @@ _vol_tracks = {}  # (kind,key) -> (tx0, tx1, cy)
 _vol_row_items = {}  # (kind,key) -> (fill_id, thumb_id, label_id)
 _vol_mutes = {}  # (kind,key) -> rect
 _vol_expands = {}  # group key -> rect
+_vol_steps = {}  # (kind,key) -> (- rect, + rect)
+_step_hold = None  # (delta, kind, key) while a -/+ button is held
+_step_after = None  # Tk after id of the hold-repeat
+_slider_minus = None  # master strip - button rect
+_slider_plus = None  # master strip + button rect
 _vol_back = None  # popup header back-button rect
 _vol_close = None  # popup header X rect
 _vol_menu_w = 680
@@ -2443,6 +2448,71 @@ def _app_drag_apply(kind, key, frac):
         _send_app_volume(s['id'], frac)
     _apps_snapshot = _apps_snapshot_of(_app_streams)
 
+def _step_apply(delta, kind, key):
+    """One step of a -/+ button: 5 points on the master strip, 5% on
+    an app row. Live sends follow the same rule as the slider drags
+    (master sends live only while the OSD is suppressed); fast-path
+    canvas updates keep the hold-repeat cheap."""
+    if kind == 'master':
+        if volume_pct is None:
+            return
+        apply_volume(volume_pct + delta, send=_suppress_active)
+        try:
+            if not _update_slider_fast():
+                draw(session)
+        except Exception:
+            draw(session)
+        return
+    if kind == 'group':
+        g = _group_of(key)
+        cur = g['vol'] if g else None
+    else:
+        s = next((s for s in _app_streams if s['id'] == key), None)
+        cur = s['vol'] if s else None
+    if cur is None:
+        return
+    _app_drag_apply(kind, key, cur + delta / 100.0)
+    try:
+        if not _update_app_slider_fast(kind, key):
+            draw(session)
+    except Exception:
+        draw(session)
+
+def _step_cancel():
+    """Stop a -/+ hold repeat (button released, panel closed)."""
+    global _step_hold, _step_after
+    _step_hold = None
+    if _step_after is not None:
+        try:
+            root.after_cancel(_step_after)
+        except Exception:
+            pass
+        _step_after = None
+
+def _step_tick():
+    """Hold-repeat: after the initial delay, keep stepping while the
+    button stays pressed."""
+    global _step_after
+    _step_after = None
+    if _step_hold is None or session is None or not volume_open:
+        _step_cancel()
+        return
+    delta, kind, key = _step_hold
+    _step_apply(delta, kind, key)
+    _step_after = root.after(120, _step_tick)
+
+def _step_start(delta, kind, key):
+    """Press on a -/+ button: step once now, then repeat after 350ms."""
+    global _step_hold, _step_after, _app_last_send, _app_last_pct
+    _step_cancel()
+    if kind == 'master':
+        refresh_volume(force=True)
+    _app_last_send = 0.0  # app rows: send the first repeat immediately
+    _app_last_pct = None
+    _step_hold = (delta, kind, key)
+    _step_apply(delta, kind, key)
+    _step_after = root.after(350, _step_tick)
+
 def _apps_poll_worker():
     """While the volume panel is open: refetch the stream list
     every 2s OFF the UI thread and hand snapshots to the main
@@ -2883,11 +2953,12 @@ def draw_volume_slider(P):
     arrow (multi-stream apps), slider and percent; tapping the
     arrow swaps the list for that app's individual streams
     (popup with back/X in its header) — and the master slider
-    at the bottom (mute icon, draggable track; sends on release). The
+    at the bottom (mute icon, -/+ steps, draggable track; sends on
+    release only without OSD suppression). The
     app list height is capped and scrolls. All targets are
     touch-sized (56px)."""
-    global _slider_panel, _slider_mute, _slider_track, _slider_fill, _slider_thumb, _slider_label, _slider_geom, _slider_label_colors
-    global _vol_popup_group, _vol_scroll, _vol_content_h, _vol_view_h, _vol_thumb, _vol_view, _vol_vis, _vol_row_defs, _vol_rows, _vol_tracks, _vol_row_items, _vol_mutes, _vol_expands, _vol_back, _vol_close
+    global _slider_panel, _slider_mute, _slider_minus, _slider_plus, _slider_track, _slider_fill, _slider_thumb, _slider_label, _slider_geom, _slider_label_colors
+    global _vol_popup_group, _vol_scroll, _vol_content_h, _vol_view_h, _vol_thumb, _vol_view, _vol_vis, _vol_row_defs, _vol_rows, _vol_tracks, _vol_row_items, _vol_mutes, _vol_expands, _vol_steps, _vol_back, _vol_close
     refresh_volume()
     _ensure_apps_poll()
     W = 680
@@ -2936,6 +3007,7 @@ def draw_volume_slider(P):
         cv.create_line([(x1 - 42, y0 + 33), (x1 - 22, y0 + 15)], fill=P['text_muted'], width=4)
         cv.create_line(x0 + 16, y0 + 48, x1 - 16, y0 + 48, fill=P['card_edge'], width=2)
     _vol_tracks, _vol_row_items, _vol_mutes, _vol_expands = {}, {}, {}, {}
+    _vol_steps = {}
     _vol_rows = []
     _vol_vis = set()
     if not defs:
@@ -2960,11 +3032,21 @@ def draw_volume_slider(P):
     _slider_mute = (x0 + 8, my0 + 8, x0 + 64, y1 - 8)
     draw_placeholder_volume(x0 + 36, cy, P['text_muted'] if volume_muted else P['text_name'],
                             volume_muted, volume_pct)
-    # No +/- step buttons on the master strip (by design): each
-    # tap would send once and let Steam's OSD front over the
-    # switcher, flashing cover/uncover per tap. The slider only
-    # (sends on release), plus arrow-key steps, is the master UX.
-    tx0, tx1, th = x0 + 72, x1 - 96, 14
+    # -/+ step buttons flank the master track: tap steps 5 points,
+    # holding repeats (_step_tick). Live sends are fine now that the
+    # volume OSD is suppressed; without suppression it stays
+    # local-only and sends once on release.
+    _slider_minus = (x0 + 72, my0 + 8, x0 + 128, y1 - 8)
+    _slider_plus = (x1 - 152, my0 + 8, x1 - 96, y1 - 8)
+    for rect, glyph in ((_slider_minus, '-'), (_slider_plus, '+')):
+        bcx, bcy = (rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2
+        br = 22
+        cv.create_oval(bcx - br, bcy - br, bcx + br, bcy + br,
+                       fill=P['card'], outline=P['card_edge'], width=2)
+        cv.create_line([(bcx - 10, bcy), (bcx + 10, bcy)], fill=P['text_title'], width=4)
+        if glyph == '+':
+            cv.create_line([(bcx, bcy - 10), (bcx, bcy + 10)], fill=P['text_title'], width=4)
+    tx0, tx1, th = x0 + 136, x1 - 160, 14
     _slider_track = (tx0, tx1, cy)
     cv.create_rectangle(tx0, cy - th // 2, tx1, cy + th // 2, fill=P['card'], outline=P['card_edge'], width=2)
     pct = volume_pct or 0
@@ -2998,10 +3080,10 @@ def _update_slider_fast():
 
 def _draw_vol_row(P, i, y_top, x0, x1, kind, key, label, vol, muted, expandable):
     """One app/stream row: mute button, expand arrow (groups
-    with several streams), name, slider track, percent. Items
-    are tagged for fast scrolling; hit rects are registered
+    with several streams), name, slider track, -/+ steps, percent.
+    Items are tagged for fast scrolling; hit rects are registered
     only when the row is fully visible."""
-    global _vol_vis
+    global _vol_vis, _vol_steps
     ROW_H = VOL_ROW_H
     cy = y_top + ROW_H // 2
     rtag = ('volcontent', 'volrow%d' % i)
@@ -3025,7 +3107,7 @@ def _draw_vol_row(P, i, y_top, x0, x1, kind, key, label, vol, muted, expandable)
     # air before the percent label (its thumb used to cover
     # the "1" of 100%).
     name_x = x0 + 122 if expandable else x0 + 80
-    tx0, tx1, th, r = x0 + 272, x1 - 116, VOL_TRACK_H, VOL_THUMB_R
+    tx0, tx1, th, r = x0 + 272, x1 - 168, VOL_TRACK_H, VOL_THUMB_R
     if full:
         _vol_tracks[(kind, key)] = (tx0, tx1, cy)
     cv.create_text(name_x, cy, text=fit_text(label, tx0 - name_x - 10, VOL_NAME_FONT),
@@ -3038,19 +3120,32 @@ def _draw_vol_row(P, i, y_top, x0, x1, kind, key, label, vol, muted, expandable)
     pct_id = cv.create_text(x1 - 16, cy, text='%d%%' % int(round(vol * 100)),
                             fill=P['text_muted'] if muted else P['text_title'],
                             font=('Sans', 20, 'bold'), anchor='e', tag=rtag)
+    # -/+ step buttons right of the track (tap steps 5%, hold repeats).
+    minus = (x1 - 162, y_top + 8, x1 - 118, y_top + 60)
+    plus = (x1 - 114, y_top + 8, x1 - 70, y_top + 60)
+    for rect, glyph in ((minus, '-'), (plus, '+')):
+        bcx, bcy = (rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2
+        br = 18
+        cv.create_oval(bcx - br, bcy - br, bcx + br, bcy + br,
+                       fill=P['card'], outline=P['card_edge'], width=2, tag=rtag)
+        cv.create_line([(bcx - 8, bcy), (bcx + 8, bcy)], fill=P['text_title'], width=3, tag=rtag)
+        if glyph == '+':
+            cv.create_line([(bcx, bcy - 8), (bcx, bcy + 8)], fill=P['text_title'], width=3, tag=rtag)
+    if full:
+        _vol_steps[(kind, key)] = (minus, plus)
     _vol_row_items[(kind, key)] = (fill_id, thumb_id, pct_id)
     cv.create_line(x0 + 16, y_top + ROW_H, x1 - 16, y_top + ROW_H, fill=P['card_edge'], width=1, tag=rtag)
 
 def _refresh_vol_vis():
     """After a fast vol-list scroll: show/hide changed rows and
     rebuild hit rects (same layout math as _draw_vol_row)."""
-    global _vol_vis, _vol_rows, _vol_tracks, _vol_mutes, _vol_expands
+    global _vol_vis, _vol_rows, _vol_tracks, _vol_mutes, _vol_expands, _vol_steps
     ct, cb = _vol_view
     W = _vol_menu_w
     x0 = (1280 - W) // 2
     x1 = x0 + W
     vis = set()
-    rows, tracks, mutes, expands = [], {}, {}, {}
+    rows, tracks, mutes, expands, steps = [], {}, {}, {}, {}
     for i, (kind, key, label, vol, muted, expandable) in enumerate(_vol_row_defs):
         y_top = ct + i * VOL_ROW_H - _vol_scroll
         if y_top < ct or y_top + VOL_ROW_H > cb:
@@ -3058,13 +3153,16 @@ def _refresh_vol_vis():
         vis.add(i)
         cy = y_top + VOL_ROW_H // 2
         rows.append((x0 + 8, y_top, x1 - 8, y_top + VOL_ROW_H, kind, key))
-        tracks[(kind, key)] = (x0 + 272, x1 - 116, cy)
+        tracks[(kind, key)] = (x0 + 272, x1 - 168, cy)
         mutes[(kind, key)] = (x0 + 8, y_top + 8, x0 + 64, y_top + 60)
+        steps[(kind, key)] = ((x1 - 162, y_top + 8, x1 - 118, y_top + 60),
+                             (x1 - 114, y_top + 8, x1 - 70, y_top + 60))
         if expandable:
             expands[key] = (x0 + 70, y_top + 8, x0 + 114, y_top + 60)
     for i in vis ^ _vol_vis:
         cv.itemconfigure('volrow%d' % i, state='normal' if i in vis else 'hidden')
     _vol_vis, _vol_rows, _vol_tracks, _vol_mutes, _vol_expands = vis, rows, tracks, mutes, expands
+    _vol_steps = steps
 
 def scroll_vol_to(new_offset):
     """Fast-path app-list scroll (see scroll_main_to)."""
@@ -3784,6 +3882,7 @@ def end_session(commit):
     wifi_open = False
     _wifi_scroll = 0
     cal_open = False
+    _step_cancel()
     flush_volume()
     unsuppress_volume_overlay()
     chosen = session.commit() if commit else (session.cancel() or None)
@@ -3833,6 +3932,11 @@ def on_canvas_click(event):
                     log('expand app streams:', key)
                     draw(session)
                     return
+            for (kind, key), (minus, plus) in list(_vol_steps.items()):
+                for rect, delta in ((minus, -5), (plus, 5)):
+                    if rect[0] <= event.x <= rect[2] and rect[1] <= event.y <= rect[3]:
+                        _step_start(delta, kind, key)
+                        return
             for (kind, key), (tx0, tx1, tcy) in list(_vol_tracks.items()):
                 if tx0 - 8 <= event.x <= tx1 + 8 and tcy - VOL_ROW_H // 2 <= event.y <= tcy + VOL_ROW_H // 2:
                     _vol_drag_app = (kind, key)
@@ -3856,6 +3960,10 @@ def on_canvas_click(event):
                 toggle_volume_mute()
                 draw(session)
                 return
+            for rect, delta in ((_slider_minus, -5), (_slider_plus, 5)):
+                if rect and rect[0] <= event.x <= rect[2] and rect[1] <= event.y <= rect[3]:
+                    _step_start(delta, 'master', None)
+                    return
             tx0, tx1, tcy = _slider_track
             if tx0 - 8 <= event.x <= tx1 + 8 and tcy - 28 <= event.y <= tcy + 28:
                 _vol_drag = True
@@ -4215,6 +4323,15 @@ def on_canvas_release(event):
                     draw(session)
             except Exception:
                 draw(session)
+    if _step_hold is not None:
+        _step_cancel()
+        if _vol_pending and volume_pct is not None:
+            # Fallback (no OSD suppression): the repeats were local
+            # only, so send the final level once, like the drag.
+            _send_volume(volume_pct, volume_muted)
+            _vol_last_pct = volume_pct
+            _vol_pending = False
+            log('volume step released at', volume_pct, '%')
     if _vol_drag_app:
         kind, key = _vol_drag_app
         _vol_drag_app = None
