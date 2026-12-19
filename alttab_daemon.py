@@ -2885,7 +2885,7 @@ def haptic_pulse():
                     "if(c)i=c.nControllerIndex;}catch(e){}return i;})()",
                     'SharedJSContext', timeout=2)
                 _haptic_index = int(raw)
-            _cdp_evaluate('SteamClient.Input.TriggerSimpleHapticEvent(%d, 2, 6, 2, 0)' % _haptic_index,
+            _cdp_evaluate('SteamClient.Input.TriggerSimpleHapticEvent(%d, 2, 2, 4, -5)' % _haptic_index,
                           'SharedJSContext', timeout=2)
         except Exception:
             _haptic_index = None
