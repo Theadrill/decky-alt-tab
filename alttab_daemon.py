@@ -466,6 +466,28 @@ def _cdp_evaluate(expr, title_sub='SharedJSContext', timeout=5):
         except Exception:
             pass
 
+def _notify_steam_running_app(appid):
+    """Tell Steam's UI which app is now front, via the same
+    SetRunningApp it calls when itself switches apps. Steam's
+    MainRunningAppID (menu highlight, overlay composition, virtual
+    keyboard) only follows Steam-initiated switches, so our
+    baselayer writes otherwise leave it stale. Fire-and-forget in a
+    worker: the CDP round-trip must never block the Tk thread, and
+    a wedged webhelper must not delay the switch."""
+    try:
+        appid = int(appid)
+    except (TypeError, ValueError):
+        return
+    if not appid or appid in (769, 413090, 413091, int(APPID)):
+        return
+    def worker():
+        try:
+            _cdp_evaluate('window.SteamUIStore && window.SteamUIStore.SetRunningApp(%d)' % appid,
+                          timeout=1.5)
+        except Exception as e:
+            log('steam running-app notify failed:', e)
+    threading.Thread(target=worker, daemon=True).start()
+
 def cdp_open_menu(which):
     ms = "window.SteamUIStore&&window.SteamUIStore.ActiveWindowInstance&&window.SteamUIStore.ActiveWindowInstance.MenuStore"
     if which == 'MAIN':
@@ -1520,6 +1542,7 @@ class Session:
         rest = [a for a in self.saved if a != APPID and a != chosen]
         if chosen:
             set_baselayer([chosen] + rest)
+            _notify_steam_running_app(chosen)
         else:
             set_baselayer(self.saved)
         log('commit ->', chosen)
@@ -3632,6 +3655,7 @@ def _direct_commit_prev(dt_ms):
     saved = [a for a in read_cardinal_root('GAMESCOPECTRL_BASELAYER_APPID') if a != APPID]
     set_baselayer([prev] + [a for a in saved if a != prev])
     mru_push(prev)
+    _notify_steam_running_app(prev)
     log('commit ->', prev)
 
 def end_session(commit):
