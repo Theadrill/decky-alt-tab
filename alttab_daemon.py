@@ -1435,7 +1435,7 @@ def focusable_apps():
 # ---------------- session state ----------------
 class Session:
     def __init__(self, sticky, via_touch=False):
-        global volume_open, _vol_drag, _vol_pending, bt_open, _footer_pressed, _bt_scroll, _press_info, _vol_popup_group, _vol_scroll, _vol_drag_app, wifi_open, _wifi_scroll, cal_open
+        global volume_open, _vol_drag, _vol_pending, bt_open, _footer_pressed, _bt_scroll, _press_info, _vol_popup_group, _vol_scroll, _vol_drag_app, wifi_open, _wifi_scroll, cal_open, _footer_refresh_pending
         volume_open = False
         _vol_drag = False
         _vol_pending = False
@@ -1506,9 +1506,13 @@ class Session:
         # Paint BEFORE flipping the baselayer: gamescope may present
         # the surface's previous frame first if the property change
         # lands before our redraw (stale-palette flash on open).
-        draw(self)
+        draw(self, footer_cache_only=True)
         root.update()
         set_baselayer([APPID] + self.saved)
+        if FOOTER:
+            # First paint used cached footer states; refresh them for
+            # real on the next poll tick, with the UI already visible.
+            _footer_refresh_pending = True
         log('session start sticky=%s apps=%s sel=%d current=%s' % (sticky, self.apps, self.sel, self.current))
 
     def commit(self):
@@ -1533,6 +1537,7 @@ shift_devices = set()
 meta_down_at = None
 meta_other = False
 _footer_stamp = None
+_footer_refresh_pending = False  # post-flip footer state refresh (see poll_events)
 volume_open = False
 volume_pct = None
 volume_muted = False
@@ -2389,6 +2394,12 @@ def _bt_state(force=False):
         _bt_cache_ts = now
     return _bt_cache
 
+def _bt_state_cached():
+    """Last Bluetooth read, never refreshed. First-paint path:
+    opening must not block on the ~60ms of bluetoothctl; the
+    post-flip refresh in poll_events fills it right after."""
+    return _bt_cache if _bt_cache is not None else ([], False)
+
 def _bt_toggle_worker(addr, action):
     """Runs bluetoothctl connect/disconnect off the UI thread
     (a connect attempt can block for seconds)."""
@@ -2532,6 +2543,11 @@ def _wifi_state(force=False):
         _wifi_cache = read_wifi()
         _wifi_cache_ts = now
     return _wifi_cache
+
+def _wifi_state_cached():
+    """Last Wi-Fi read, never refreshed (first-paint path: no
+    nmcli/CDP before the flip; poll_events refreshes after)."""
+    return _wifi_cache if _wifi_cache is not None else ([], False)
 
 def _wifi_toggle_worker(name, action, devid, wap):
     """Connect/disconnect via Steam's network API off the UI
@@ -3311,12 +3327,17 @@ def _footer_pill_pts(rx0, ry0, rx1, ry1):
             pts += [ccx + qr * math.cos(a), ccy + qr * math.sin(a)]
     return pts
 
-def draw_footer(P):
+def draw_footer(P, cache_only=False):
     """Info bar fixed to the bottom of the screen (full width,
     below the switcher panel, which is centered): date/time left,
     battery right, with volume/Bluetooth/Wi-Fi as dimmed
     placeholders (no system logic yet) in a group left of the
-    battery; real state arrives one widget at a time."""
+    battery; real state arrives one widget at a time.
+
+    cache_only is the first-paint path used when a session opens:
+    widget states come from memory only, so the ~130ms of system
+    reads (wpctl/bluetoothctl/nmcli) never delay the flip; the
+    one-shot refresh in poll_events repaints right after."""
     px0, px1, panel_bottom = 0, 1280, 800
     global _footer_stamp
     _footer_stamp = time.strftime('%Y%m%d%H%M')
@@ -3347,7 +3368,7 @@ def draw_footer(P):
     cursor = pct_left - (39 if status in ('Charging', 'Not charging', 'Full') else 23)
     # Wi-Fi widget: lit while the radio is on (dark when off);
     # its touch target toggles the saved-networks panel.
-    _wnets, _wifi_on = _wifi_state()
+    _wnets, _wifi_on = _wifi_state_cached() if cache_only else _wifi_state()
     x1 = cursor
     x0 = x1 - 64
     FOOTER_RECTS.append((x0, fy0, x1, panel_bottom, 'wifi'))
@@ -3355,7 +3376,7 @@ def draw_footer(P):
     cursor = x0 - 10
     # Bluetooth widget: lit while the adapter is powered (the
     # paired-device list itself is fetched when its panel opens).
-    _devs, _bt_powered = _bt_state()
+    _devs, _bt_powered = _bt_state_cached() if cache_only else _bt_state()
     x1 = cursor
     x0 = x1 - 64
     FOOTER_RECTS.append((x0, fy0, x1, panel_bottom, 'bluetooth'))
@@ -3363,7 +3384,8 @@ def draw_footer(P):
     cursor = x0 - 10
     # Volume widget is live: icon reflects the real sink state and
     # its touch target toggles the slider overlay (see below).
-    refresh_volume()
+    if not cache_only:
+        refresh_volume()
     vol_color = ph if volume_pct is None else (P['text_muted'] if volume_muted else P['text_name'])
     x1 = cursor
     x0 = x1 - 64
@@ -3429,7 +3451,7 @@ def draw_title_text(sess, max_w):
         return STR['title']
     return fit_text(STR['title'], max_w, TITLE_FONT)
 
-def draw(sess):
+def draw(sess, footer_cache_only=False):
     global _sw_panel, _sw_thumb, _sw_view, _sw_vis
     P = sess.palette
     ROW_RECTS.clear()
@@ -3438,7 +3460,7 @@ def draw(sess):
     if not sess.apps:
         cv.create_text(640, 400, text=STR['empty'], fill=P['text_muted'], font=('Sans', 24))
         if FOOTER:
-            draw_footer(P)
+            draw_footer(P, cache_only=footer_cache_only)
         if volume_open:
             draw_volume_slider(P)
         if bt_open:
@@ -3498,7 +3520,7 @@ def draw(sess):
         cv.create_rectangle(240, y0, 1040, y0 + panel_h, outline=P['panel_edge'], width=3)
         cv.create_text(640, y0 + 45, text=draw_title_text(sess, 768), fill=P['text_title'], font=TITLE_FONT)
         if FOOTER:
-            draw_footer(P)
+            draw_footer(P, cache_only=footer_cache_only)
         if volume_open:
             draw_volume_slider(P)
         if bt_open:
@@ -3576,7 +3598,7 @@ def draw(sess):
     cv.create_rectangle(px, py, px + panel_w, py + panel_h, outline=P['panel_edge'], width=3)
     cv.create_text(640, py + 32, text=draw_title_text(sess, panel_w - 24), fill=P['text_title'], font=TITLE_FONT)
     if FOOTER:
-        draw_footer(P)
+        draw_footer(P, cache_only=footer_cache_only)
     if volume_open:
         draw_volume_slider(P)
     if bt_open:
@@ -4121,7 +4143,7 @@ cv.bind('<Button-4>', on_canvas_wheel)
 cv.bind('<Button-5>', on_canvas_wheel)
 
 def poll_events():
-    global session, alt_down, shift_down, meta_down_at, meta_other, _footer_stamp, volume_open, _focus_stolen, bt_open, _vol_popup_group, _vol_scroll, wifi_open, cal_open, _steal_giveup, _pending_tap_at
+    global session, alt_down, shift_down, meta_down_at, meta_other, _footer_stamp, volume_open, _focus_stolen, bt_open, _vol_popup_group, _vol_scroll, wifi_open, cal_open, _steal_giveup, _pending_tap_at, _footer_refresh_pending
     try:
         while True:
             devname, name, val = ev_queue.get_nowait()
@@ -4322,6 +4344,17 @@ def poll_events():
         _pending_tap_at = None
         session = Session(sticky=False)
         session._tab_at = _tab0
+    # One-shot footer refresh right after a flip: the first paint
+    # drew the widget states from memory only (draw_footer
+    # cache_only), so the ~130ms of system reads happen here, with
+    # the UI already visible, instead of delaying the opening.
+    if _footer_refresh_pending:
+        _footer_refresh_pending = False
+        if session is not None:
+            _bt_state(force=True)
+            _wifi_state(force=True)
+            refresh_volume(force=True)
+            draw(session)
     # Keep the info footer fresh while a session stays open (the
     # clock/battery otherwise only update on navigation redraws).
     if session is not None and FOOTER and session.apps:
