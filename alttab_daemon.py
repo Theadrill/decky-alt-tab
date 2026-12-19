@@ -2887,7 +2887,7 @@ def haptic_pulse():
                     d = InputDevice(p)
                     if ecodes.FF_RUMBLE in d.capabilities().get(ecodes.EV_FF, []):
                         et = EffectType()
-                        et.ff_rumble_effect = Rumble(strong_magnitude=0x9000, weak_magnitude=0x9000)
+                        et.ff_rumble_effect = Rumble(strong_magnitude=0xC000, weak_magnitude=0xC000)
                         _haptic_eid = d.upload_effect(
                             Effect(ecodes.FF_RUMBLE, -1, 0, Trigger(0, 0),
                                    Replay(length=70, delay=0), et))
@@ -2903,6 +2903,21 @@ def haptic_pulse():
     except Exception:
         _haptic_dev = None
         _haptic_tried = False
+
+_FOOTER_BUTTONS = ('date', 'volume', 'bluetooth', 'wifi')
+
+def _ui_surface_at(x, y):
+    """True when (x, y) is a touch-down on one of our UI surfaces
+    (switcher panel, widget panel or footer button). Presses there
+    are consumed by the UI, so they earn the haptic feedback; a tap
+    on the empty background (which cancels) does not."""
+    if FOOTER and y >= 800 - FOOTER_H:
+        return any(n in _FOOTER_BUTTONS and x0 <= x <= x1 and y0 <= y <= y1
+                   for (x0, y0, x1, y1, n) in FOOTER_RECTS)
+    for panel in (_sw_panel, _slider_panel, _bt_panel, _wifi_panel, _cal_panel):
+        if panel and panel[0] <= x <= panel[2] and panel[1] <= y <= panel[3]:
+            return True
+    return False
 
 def draw_placeholder_wifi(cx, fy, color):
     """Wi-Fi fan icon. Returns the created item ids (for
@@ -3899,6 +3914,8 @@ def on_canvas_click(event):
     _pointer_down = True
     _set_cursor_shown(False)  # touches/clicks never draw a cursor
     _press_info = None
+    if _ui_surface_at(event.x, event.y):
+        haptic_pulse()
     if volume_open and _slider_panel:
         px0, py0, px1, py1 = _slider_panel
         if px0 <= event.x <= px1 and py0 <= event.y <= py1:
@@ -4078,9 +4095,8 @@ def on_canvas_click(event):
         # switcher session. The volume widget toggles its slider.
         name = next((n for (x0, y0, x1, y1, n) in FOOTER_RECTS
                      if x0 <= event.x <= x1 and y0 <= event.y <= y1), 'bar')
-        if name in ('date', 'volume', 'bluetooth', 'wifi'):
+        if name in _FOOTER_BUTTONS:
             _footer_pressed = name
-            haptic_pulse()
         if name == 'volume':
             if volume_open:
                 volume_open = False
