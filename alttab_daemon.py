@@ -3107,7 +3107,7 @@ def _draw_vol_row(P, i, y_top, x0, x1, kind, key, label, vol, muted, expandable)
     # air before the percent label (its thumb used to cover
     # the "1" of 100%).
     name_x = x0 + 122 if expandable else x0 + 80
-    tx0, tx1, th, r = x0 + 272, x1 - 216, VOL_TRACK_H, VOL_THUMB_R
+    tx0, tx1, th, r = x0 + 272, x1 - 244, VOL_TRACK_H, VOL_THUMB_R
     if full:
         _vol_tracks[(kind, key)] = (tx0, tx1, cy)
     cv.create_text(name_x, cy, text=fit_text(label, tx0 - name_x - 10, VOL_NAME_FONT),
@@ -3121,11 +3121,11 @@ def _draw_vol_row(P, i, y_top, x0, x1, kind, key, label, vol, muted, expandable)
                             fill=P['text_muted'] if muted else P['text_title'],
                             font=('Sans', 20, 'bold'), anchor='e', tag=rtag)
     # -/+ step buttons right of the track (tap steps 5%, hold repeats),
-    # sized to the Material 48x48dp touch minimum. Gaps: 12px clear of
-    # the thumb at 100%, 8px between the buttons, 16px before the
-    # percent label (no accidental slider/label touches).
-    minus = (x1 - 186, y_top + 6, x1 - 138, y_top + 62)
-    plus = (x1 - 130, y_top + 6, x1 - 82, y_top + 62)
+    # sized to the Material 48x48dp touch minimum. Generous gaps so a
+    # near-miss never hits the slider or the label: 12px clear of the
+    # thumb at 100%, 12px between the buttons, 40px before the percent.
+    minus = (x1 - 214, y_top + 6, x1 - 166, y_top + 62)
+    plus = (x1 - 154, y_top + 6, x1 - 106, y_top + 62)
     for rect, glyph in ((minus, '-'), (plus, '+')):
         bcx, bcy = (rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2
         br = 20
@@ -3156,10 +3156,10 @@ def _refresh_vol_vis():
         vis.add(i)
         cy = y_top + VOL_ROW_H // 2
         rows.append((x0 + 8, y_top, x1 - 8, y_top + VOL_ROW_H, kind, key))
-        tracks[(kind, key)] = (x0 + 272, x1 - 216, cy)
+        tracks[(kind, key)] = (x0 + 272, x1 - 244, cy)
         mutes[(kind, key)] = (x0 + 8, y_top + 8, x0 + 64, y_top + 60)
-        steps[(kind, key)] = ((x1 - 186, y_top + 6, x1 - 138, y_top + 62),
-                             (x1 - 130, y_top + 6, x1 - 82, y_top + 62))
+        steps[(kind, key)] = ((x1 - 214, y_top + 6, x1 - 166, y_top + 62),
+                             (x1 - 154, y_top + 6, x1 - 106, y_top + 62))
         if expandable:
             expands[key] = (x0 + 70, y_top + 8, x0 + 114, y_top + 60)
     for i in vis ^ _vol_vis:
