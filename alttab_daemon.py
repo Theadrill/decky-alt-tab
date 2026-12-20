@@ -505,6 +505,37 @@ def _notify_steam_running_app(appid):
             log('steam running-app notify failed:', e)
     threading.Thread(target=worker, daemon=True).start()
 
+def _app_closable(appid):
+    """Apps the close-X may target: never the Steam client itself
+    (769 and its internal shell apps) nor our fake switcher app."""
+    try:
+        return int(appid) not in (769, 413090, 413091, int(APPID))
+    except (TypeError, ValueError):
+        return False
+
+def _terminate_app(appid):
+    """Close a running app exactly like the Steam menu's Exit Game:
+    TerminateApp with the app's real 64-bit gameid, resolved from
+    Steam's own appStore (regular games use the appid as gameid,
+    non-Steam shortcuts a derived id). Fire-and-forget in a worker,
+    same reasoning as the running-app notify."""
+    try:
+        appid = int(appid)
+    except (TypeError, ValueError):
+        return
+    if not appid or not _app_closable(appid):
+        return
+    expr = ('(()=>{try{const a=(window.appStore&&window.appStore.allApps||[])'
+            '.find(x=>x.appid===%d);if(!a)return "no appStore entry";'
+            'const g=a.GetGameID();SteamClient.Apps.TerminateApp(g,false);'
+            'return String(g);}catch(e){return "err "+e;}})()' % appid)
+    def worker():
+        try:
+            log('terminate app', appid, '->', _cdp_evaluate(expr, timeout=2))
+        except Exception as e:
+            log('terminate app failed:', e)
+    threading.Thread(target=worker, daemon=True).start()
+
 def cdp_open_menu(which):
     ms = "window.SteamUIStore&&window.SteamUIStore.ActiveWindowInstance&&window.SteamUIStore.ActiveWindowInstance.MenuStore"
     if which == 'MAIN':
@@ -1652,6 +1683,8 @@ VOL_THUMB_R = 18  # slider thumb radius (36px diameter for touch)
 VOL_TRACK_H = 16
 CAL_TOP_FONT = tkfont.Font(family='Sans', size=16)  # calendar flyout today-header (fit_text needs a Font; 16pt fits the longest pt-BR date in 340px)
 ROW_RECTS = []
+SW_X_RECTS = []  # (x0, y0, x1, y1, idx) close-X touch targets per visible card/row
+_sw_x_pending = None  # idx awaiting the second tap (confirmation)
 FOOTER_RECTS = []  # (x0, y0, x1, y1, widget name) touch targets in the bottom bar
 
 # --- scrolling (panels are capped in height, close to their
@@ -3688,10 +3721,38 @@ def draw_title_text(sess, max_w):
         return STR['title']
     return fit_text(STR['title'], max_w, TITLE_FONT)
 
+CLOSE_X_R = 16  # visual radius of the round close button (48x48 touch target)
+
+def draw_close_x(cx, cy, idx, tag, hit=True):
+    """Round red close button: one component drawn on every
+    switcher entry (thumb card or list row). The first tap arms it
+    (glyph turns into a check), the second tap closes the app.
+    Registers its 48x48 touch target (Material dp guideline; the
+    visible circle stays smaller) in SW_X_RECTS only when the
+    entry is fully visible (offscreen rows are hidden afterwards
+    and must not stay tappable)."""
+    r = CLOSE_X_R
+    armed = _sw_x_pending == idx
+    cv.create_oval(cx - r, cy - r, cx + r, cy + r,
+                   fill='#e5484d' if armed else '#b3262e',
+                   outline='#ffffff' if armed else '', width=2, tag=tag)
+    if armed:
+        cv.create_line(cx - 6, cy + 1, cx - 1, cy + 6, cx + 7, cy - 6,
+                       fill='#ffffff', width=3, capstyle='round',
+                       joinstyle='round', tag=tag)
+    else:
+        cv.create_line(cx - 6, cy - 6, cx + 6, cy + 6, fill='#ffffff',
+                       width=3, capstyle='round', tag=tag)
+        cv.create_line(cx - 6, cy + 6, cx + 6, cy - 6, fill='#ffffff',
+                       width=3, capstyle='round', tag=tag)
+    if hit:
+        SW_X_RECTS.append((cx - 24, cy - 24, cx + 24, cy + 24, idx))
+
 def draw(sess, footer_cache_only=False):
     global _sw_panel, _sw_thumb, _sw_view, _sw_vis
     P = sess.palette
     ROW_RECTS.clear()
+    SW_X_RECTS.clear()
     cv.delete('all')
     cv.create_rectangle(0, 0, 1280, 800, fill=P['bg'])
     if not sess.apps:
@@ -3729,6 +3790,7 @@ def draw(sess, footer_cache_only=False):
             name = sess.names.get(appid, 'App ' + appid)
             fg = P['text_sel'] if i == sess.sel else P['text_name']
             rtag = ('swcontent', 'swrow%d' % i)
+            visible = y - 26 >= content_top and y + 26 <= content_bottom
             if i == sess.sel:
                 cv.create_rectangle(260, y - 26, 1020, y + 26, fill=P['sel_row'], outline='', tag=rtag)
             img = sess.images.get(appid)
@@ -3736,14 +3798,16 @@ def draw(sess, footer_cache_only=False):
                 cv.create_text(268, y, text=('▸' if i == sess.sel else ''), fill=fg, font=('Sans', 22), anchor='w', tag=rtag)
                 cv.create_image(318, y, image=img, anchor='center', tag=rtag)
                 tx = 352
-                label = fit_text(name, 1020 - tx - 12)
+                label = fit_text(name, 1020 - tx - 52)
             else:
                 tx = 300
                 marker = '▸ ' if i == sess.sel else '  '
-                label = fit_text(marker + name, 1020 - tx - 12)
-            if y - 26 >= content_top and y + 26 <= content_bottom:
+                label = fit_text(marker + name, 1020 - tx - 52)
+            if visible:
                 ROW_RECTS.append((260, y - 26, 1020, y + 26, i))
             cv.create_text(tx, y, text=label, fill=fg, font=('Sans', 22), anchor='w', tag=rtag)
+            if _app_closable(appid):
+                draw_close_x(994, y, i, rtag, hit=visible)
         _sw_view = (content_top, content_bottom)
         _sw_vis = {idx for (_x0, _y0, _x1, _y1, idx) in ROW_RECTS}
         for i in range(len(sess.apps)):
@@ -3790,11 +3854,12 @@ def draw(sess, footer_cache_only=False):
         # non-fully-visible cards are hidden after the loop.
         sel = (i == sess.sel)
         rtag = ('swcontent', 'swrow%d' % i)
+        visible = cy >= content_top and cy + CARD_H <= content_bottom
         cv.create_rectangle(cx, cy, cx + CARD_W, cy + CARD_H,
                             fill=P['card_sel'] if sel else P['card'],
                             outline=P['accent'] if sel else P['card_edge'], width=3 if sel else 1,
                             tag=rtag)
-        if cy >= content_top and cy + CARD_H <= content_bottom:
+        if visible:
             ROW_RECTS.append((cx, cy, cx + CARD_W, cy + CARD_H, i))
         name = sess.names.get(appid, 'App ' + appid)
         thumb = sess.thumbs.get(appid)
@@ -3822,6 +3887,8 @@ def draw(sess, footer_cache_only=False):
             label = fit_text(name, CARD_W - 20, NAME_FONT16)
             cv.create_text(cx + CARD_W // 2, label_y, text=label,
                            fill=fg, font=('Sans', 16), anchor='center', tag=rtag)
+        if _app_closable(appid):
+            draw_close_x(cx + CARD_W - 12, cy + 8, i, rtag, hit=visible)
     _sw_view = (content_top, content_bottom)
     _sw_vis = {idx for (_x0, _y0, _x1, _y1, idx) in ROW_RECTS}
     for i in range(len(sess.apps)):
@@ -3873,9 +3940,10 @@ def _direct_commit_prev(dt_ms):
     log('commit ->', prev)
 
 def end_session(commit):
-    global session, volume_open, _vol_drag, bt_open, _footer_pressed, _press_info, _vol_popup_group, _vol_scroll, _vol_drag_app, wifi_open, _wifi_scroll, cal_open
+    global session, volume_open, _vol_drag, bt_open, _footer_pressed, _press_info, _vol_popup_group, _vol_scroll, _vol_drag_app, wifi_open, _wifi_scroll, cal_open, _sw_x_pending
     if session is None:
         return
+    _sw_x_pending = None
     volume_open = False
     _vol_drag = False
     bt_open = False
@@ -3894,8 +3962,30 @@ def end_session(commit):
     session = None
     mru_push(chosen) if chosen else None
 
+def _close_app(idx):
+    """Confirmed close-X: terminate the app exactly like Steam's
+    Exit Game and drop its entry from the open session."""
+    global session, _sw_x_pending
+    if session is None or not (0 <= idx < len(session.apps)):
+        return
+    appid = session.apps[idx]
+    log('close app', appid, session.names.get(appid, '?'))
+    _terminate_app(appid)
+    _sw_x_pending = None
+    session.apps.pop(idx)
+    for attr in ('names', 'thumbs', 'images', 'small_images'):
+        getattr(session, attr, {}).pop(appid, None)
+    if len(session.apps) < 2:
+        end_session(commit=False)
+        return
+    if session.sel >= len(session.apps):
+        session.sel = len(session.apps) - 1
+    elif session.sel > idx:
+        session.sel -= 1
+    draw(session)
+
 def on_canvas_click(event):
-    global session, volume_open, _vol_drag, _vol_last_pct, bt_open, _footer_pressed, _pointer_down, _press_info, _vol_popup_group, _vol_scroll, _vol_drag_app, _app_streams, _apps_snapshot, _app_last_send, _app_last_pct, wifi_open, cal_open, _cal_view, _cal_selected, _cal_collapsed
+    global session, volume_open, _vol_drag, _vol_last_pct, bt_open, _footer_pressed, _pointer_down, _press_info, _vol_popup_group, _vol_scroll, _vol_drag_app, _app_streams, _apps_snapshot, _app_last_send, _app_last_pct, wifi_open, cal_open, _cal_view, _cal_selected, _cal_collapsed, _sw_x_pending
     if session is None:
         return
     _pointer_down = True
@@ -3903,6 +3993,12 @@ def on_canvas_click(event):
     _press_info = None
     if _ui_surface_at(event.x, event.y):
         haptic_pulse()
+    # An armed close-X disarms on any press that is not on it.
+    _on_x = any(x0 <= event.x <= x1 and y0 <= event.y <= y1
+                for (x0, y0, x1, y1, _i) in SW_X_RECTS)
+    if _sw_x_pending is not None and not _on_x:
+        _sw_x_pending = None
+        draw(session)
     if volume_open and _slider_panel:
         px0, py0, px1, py1 = _slider_panel
         if px0 <= event.x <= px1 and py0 <= event.y <= py1:
@@ -4160,6 +4256,16 @@ def on_canvas_click(event):
         return
     g = _switcher_geom(session)
     scrollable = g['content_h'] > g['view_h']
+    # Close-X targets take priority over opening the entry: the
+    # first tap arms (check glyph), the second tap closes.
+    for (x0, y0, x1, y1, idx) in SW_X_RECTS:
+        if x0 <= event.x <= x1 and y0 <= event.y <= y1:
+            if _sw_x_pending == idx:
+                _close_app(idx)
+            else:
+                _sw_x_pending = idx
+                draw(session)
+            return
     for (x0, y0, x1, y1, idx) in ROW_RECTS:
         if x0 <= event.x <= x1 and y0 <= event.y <= y1:
             if scrollable:
