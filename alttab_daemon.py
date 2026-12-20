@@ -1684,6 +1684,7 @@ VOL_TRACK_H = 16
 CAL_TOP_FONT = tkfont.Font(family='Sans', size=16)  # calendar flyout today-header (fit_text needs a Font; 16pt fits the longest pt-BR date in 340px)
 ROW_RECTS = []
 SW_X_RECTS = []  # (x0, y0, x1, y1, idx) close-X touch targets per visible card/row
+SW_X_HIT = 24  # close-X touch target half-size (48x48: Material dp minimum)
 _sw_x_pending = None  # idx awaiting the second tap (confirmation)
 FOOTER_RECTS = []  # (x0, y0, x1, y1, widget name) touch targets in the bottom bar
 
@@ -1855,13 +1856,24 @@ def _sw_row_span(sess, g, i):
     top = ct + (i // g['cols']) * CARD_ROW_H - sess.scroll
     return top, top + CARD_ROW_H - 12
 
+def _close_x_center(g, i, top):
+    """Center of entry i's close-X: right end of a list row, or the
+    thumb card's top-right corner hanging slightly outside. `top`
+    is the entry's row/card top, as returned by _sw_row_span."""
+    if g['kind'] == 'list':
+        return 994, top + LIST_ROW_H // 2
+    cx = _sw_panel[0] + 16 + (i % g['cols']) * (204 + 12)
+    return cx + 204 - 12, top + 8
+
 def _refresh_sw_vis(g):
     """After a fast scroll move: show/hide only the rows whose
-    fully-visible status changed, and rebuild ROW_RECTS."""
+    fully-visible status changed, and rebuild ROW_RECTS and the
+    close-X targets (they move with the rows too)."""
     global _sw_vis
     ct, cb = _sw_view
     vis = set()
     ROW_RECTS.clear()
+    SW_X_RECTS.clear()
     for i in range(len(session.apps)):
         top, bottom = _sw_row_span(session, g, i)
         if top < ct or bottom > cb:
@@ -1872,6 +1884,10 @@ def _refresh_sw_vis(g):
         else:
             cx = _sw_panel[0] + 16 + (i % g['cols']) * (204 + 12)
             ROW_RECTS.append((cx, top, cx + 204, bottom, i))
+        if _app_closable(session.apps[i]):
+            cx, cy = _close_x_center(g, i, top)
+            SW_X_RECTS.append((cx - SW_X_HIT, cy - SW_X_HIT,
+                               cx + SW_X_HIT, cy + SW_X_HIT, i))
     for i in vis ^ _sw_vis:
         cv.itemconfigure('swrow%d' % i,
                          state='normal' if i in vis else 'hidden')
@@ -3746,7 +3762,8 @@ def draw_close_x(cx, cy, idx, tag, hit=True):
         cv.create_line(cx - 6, cy + 6, cx + 6, cy - 6, fill='#ffffff',
                        width=3, capstyle='round', tag=tag)
     if hit:
-        SW_X_RECTS.append((cx - 24, cy - 24, cx + 24, cy + 24, idx))
+        SW_X_RECTS.append((cx - SW_X_HIT, cy - SW_X_HIT,
+                           cx + SW_X_HIT, cy + SW_X_HIT, idx))
 
 def draw(sess, footer_cache_only=False):
     global _sw_panel, _sw_thumb, _sw_view, _sw_vis
@@ -3807,7 +3824,7 @@ def draw(sess, footer_cache_only=False):
                 ROW_RECTS.append((260, y - 26, 1020, y + 26, i))
             cv.create_text(tx, y, text=label, fill=fg, font=('Sans', 22), anchor='w', tag=rtag)
             if _app_closable(appid):
-                draw_close_x(994, y, i, rtag, hit=visible)
+                draw_close_x(*_close_x_center(g, i, y - row_h // 2), i, rtag, hit=visible)
         _sw_view = (content_top, content_bottom)
         _sw_vis = {idx for (_x0, _y0, _x1, _y1, idx) in ROW_RECTS}
         for i in range(len(sess.apps)):
@@ -3888,7 +3905,7 @@ def draw(sess, footer_cache_only=False):
             cv.create_text(cx + CARD_W // 2, label_y, text=label,
                            fill=fg, font=('Sans', 16), anchor='center', tag=rtag)
         if _app_closable(appid):
-            draw_close_x(cx + CARD_W - 12, cy + 8, i, rtag, hit=visible)
+            draw_close_x(*_close_x_center(g, i, cy), i, rtag, hit=visible)
     _sw_view = (content_top, content_bottom)
     _sw_vis = {idx for (_x0, _y0, _x1, _y1, idx) in ROW_RECTS}
     for i in range(len(sess.apps)):
@@ -3973,6 +3990,8 @@ def _close_app(idx):
     _terminate_app(appid)
     _sw_x_pending = None
     session.apps.pop(idx)
+    if appid in session.saved:
+        session.saved.remove(appid)  # never re-front a dead app on commit/cancel
     for attr in ('names', 'thumbs', 'images', 'small_images'):
         getattr(session, attr, {}).pop(appid, None)
     if len(session.apps) < 2:
@@ -3982,6 +4001,7 @@ def _close_app(idx):
         session.sel = len(session.apps) - 1
     elif session.sel > idx:
         session.sel -= 1
+    _ensure_sel_visible(session)
     draw(session)
 
 def on_canvas_click(event):
