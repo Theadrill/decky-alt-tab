@@ -4537,6 +4537,22 @@ def on_canvas_wheel(event):
                 draw(session)
         return
     if volume_open:
+        # Wheel over a track adjusts that slider (5 points/notch,
+        # same step as the -/+ buttons); elsewhere in the panel
+        # the wheel keeps scrolling the app list below.
+        step = -direction * 5  # Button-4 (up) raises, Button-5 lowers
+        if _slider_track and _slider_track[0] - 8 <= event.x <= _slider_track[1] + 8 \
+                and _slider_track[2] - 28 <= event.y <= _slider_track[2] + 28:
+            refresh_volume(force=True)
+            _step_apply(step, 'master', None)
+            log('wheel master volume ->', step)
+            return
+        for (kind, key), (tx0, tx1, tcy) in list(_vol_tracks.items()):
+            if tx0 - 8 <= event.x <= tx1 + 8 \
+                    and tcy - VOL_ROW_H // 2 <= event.y <= tcy + VOL_ROW_H // 2:
+                _step_apply(step, kind, key)
+                log('wheel app volume', kind, key, '->', step)
+                return
         if _slider_panel and _slider_panel[0] <= event.x <= _slider_panel[2] \
                 and _vol_view[0] <= event.y <= _vol_view[1] and _vol_content_h > _vol_view_h:
             try:
