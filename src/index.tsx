@@ -11,6 +11,7 @@ interface Status {
   thumb_ttl: number;
   gesture: string;
   zone_px: number;
+  zone_w_px: number;
   menu_gestures: boolean;
   footer: boolean;
   theme: string;
@@ -23,7 +24,7 @@ interface Status {
 
 const getStatus = callable<[], Status>("get_status");
 const setEnabled = callable<[enabled: boolean], Status>("set_enabled");
-const setSettings = callable<[layout: string, thumb_ttl: number, gesture: string, zone_px: number, menu_gestures: boolean, lang: string, footer: boolean, theme: string, theme_override: boolean], Status>("set_settings");
+const setSettings = callable<[layout: string, thumb_ttl: number, gesture: string, zone_px: number, menu_gestures: boolean, lang: string, footer: boolean, theme: string, theme_override: boolean, zone_w_px: number], Status>("set_settings");
 const createTouchInstaller = callable<[], Status>("create_touch_installer");
 
 // Locale: en-US (default) or pt-BR, from the Steam client's language
@@ -97,6 +98,8 @@ const STR = {
     off: "Off",
     areaHeight: "Activation area height",
     areaHeightDesc: "Height in pixels of the edge/corner area where gestures start. Bigger = easier to trigger.",
+    areaWidth: "Activation area width",
+    areaWidthDesc: "Width in pixels of the centred bottom/top strip where the gesture must start. Wider is easier to hit, but triggers more easily during edge scrolls.",
     menuSwipes: "Steam menu edge swipes",
     menuSwipesDesc:
       "Swipe from the left, top-center or right edge to open the Steam menu, Home or Quick Access.",
@@ -151,6 +154,8 @@ const STR = {
     off: "Desligado",
     areaHeight: "Altura da área de acionamento",
     areaHeightDesc: "Altura em pixels da área de borda/canto onde os gestos nascem. Maior = mais fácil de acionar.",
+    areaWidth: "Largura da área de ativação",
+    areaWidthDesc: "Largura em pixels da faixa central inferior/superior onde o gesto precisa começar. Mais larga é mais fácil de acertar, mas dispara mais em roladas a partir da borda.",
     menuSwipes: "Gestos de borda pros menus Steam",
     menuSwipesDesc:
       "Arraste da esquerda, do topo ou da direita para abrir o menu Steam, o Início ou o Acesso Rápido.",
@@ -175,6 +180,8 @@ function Content() {
   const ttlTimer = useRef<number | null>(null);
   const [zoneLocal, setZoneLocal] = useState<number | null>(null);
   const zoneTimer = useRef<number | null>(null);
+  const [zoneWLocal, setZoneWLocal] = useState<number | null>(null);
+  const zoneWTimer = useRef<number | null>(null);
   const langSynced = useRef(false);
 
   useEffect(() => {
@@ -187,7 +194,7 @@ function Content() {
         // restarts the daemon with the right ALTTAB_LANG).
         if (!langSynced.current && s.lang !== loc) {
           langSynced.current = true;
-          s = await setSettings(s.layout, s.thumb_ttl, s.gesture, s.zone_px, s.menu_gestures, loc, s.footer ?? true, s.theme ?? "steam", s.theme_override ?? true);
+          s = await setSettings(s.layout, s.thumb_ttl, s.gesture, s.zone_px, s.menu_gestures, loc, s.footer ?? true, s.theme ?? "steam", s.theme_override ?? true, s.zone_w_px ?? 480);
         }
         if (alive) setStatus(s);
       } catch {}
@@ -206,9 +213,9 @@ function Content() {
     } catch {}
   };
 
-  const applySettings = async (layout: string, ttl: number, gesture: string, zone: number, menus: boolean, footer: boolean, theme: string, themeOverride: boolean, lang: Locale = loc) => {
+  const applySettings = async (layout: string, ttl: number, gesture: string, zone: number, menus: boolean, footer: boolean, theme: string, themeOverride: boolean, lang: Locale = loc, zoneW: number = zoneWLocal ?? status?.zone_w_px ?? 480) => {
     try {
-      const s = await setSettings(layout, ttl, gesture, zone, menus, lang, footer, theme, themeOverride);
+      const s = await setSettings(layout, ttl, gesture, zone, menus, lang, footer, theme, themeOverride, zoneW);
       setStatus(s);
       return s;
     } catch {
@@ -277,6 +284,28 @@ function Content() {
     }, 600);
   };
 
+  const onZoneWChange = (v: number) => {
+    setZoneWLocal(v);
+    if (zoneWTimer.current) window.clearTimeout(zoneWTimer.current);
+    zoneWTimer.current = window.setTimeout(() => {
+      void (async () => {
+        await applySettings(
+          status?.layout ?? "thumbs",
+          status?.thumb_ttl ?? 300,
+          status?.gesture ?? "bottom",
+          status?.zone_px ?? 50,
+          status?.menu_gestures ?? true,
+          status?.footer ?? true,
+          status?.theme ?? "steam",
+          status?.theme_override ?? true,
+          loc,
+          v,
+        );
+        setZoneWLocal(null);
+      })();
+    }, 600);
+  };
+
   const layout = status?.layout ?? "thumbs";
   const gesture = status?.gesture ?? "bottom";
   const menuGestures = status?.menu_gestures ?? true;
@@ -285,6 +314,8 @@ function Content() {
   const overrideOn = status?.theme_override ?? true;
   const ttlValue = ttlLocal ?? status?.thumb_ttl ?? 300;
   const zoneValue = zoneLocal ?? status?.zone_px ?? 50;
+  const zoneWValue = zoneWLocal ?? status?.zone_w_px ?? 480;
+  const showZoneW = gesture === "bottom" || gesture === "top" || menuGestures;
 
   return (
     <>
@@ -423,6 +454,21 @@ function Content() {
             onChange={(o) => void applySettings(layout, status?.thumb_ttl ?? 300, o.data as string, zoneValue, menuGestures, footerOn, themeValue, overrideOn)}
           />
         </PanelSectionRow>
+        {showZoneW ? (
+        <PanelSectionRow>
+          <SliderField
+            label={t.areaWidth}
+            description={t.areaWidthDesc}
+            value={zoneWValue}
+            min={240}
+            max={1280}
+            step={20}
+            showValue={true}
+            disabled={!status?.enabled}
+            onChange={onZoneWChange}
+          />
+        </PanelSectionRow>
+        ) : null}
         {!(gesture === "off" && !menuGestures) ? (
         <PanelSectionRow>
           <SliderField

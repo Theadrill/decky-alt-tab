@@ -46,6 +46,13 @@ try:
     ZONE_PX = max(40, min(400, int(os.environ.get('ALTTAB_ZONE_PX', '50'))))
 except Exception:
     ZONE_PX = 50
+# Width (px, centred) of the bottom/top activation strip where the
+# gesture must start (ALTTAB_ZONE_W_PX, menu slider). Corner zones and
+# the left/right menu strips keep using ZONE_PX as their thickness.
+try:
+    ZONE_W_PX = max(40, min(1280, int(os.environ.get('ALTTAB_ZONE_W_PX', '480'))))
+except Exception:
+    ZONE_W_PX = 480
 # Edge swipes for the Steam menus: left-center -> Steam (main) menu,
 # right-center -> Quick Access (Options) menu, invoked through the
 # SteamUI MenuStore via CDP (no virtual gamepad involved).
@@ -309,15 +316,21 @@ def touchscreen_name(path):
     except Exception:
         return None
 
+def _center_band():
+    """(left, right) of the centred horizontal activation strip."""
+    left = (1280 - ZONE_W_PX) // 2
+    return left, left + ZONE_W_PX
+
 def gesture_zone(sx, sy):
-    # ZONE_PX is the activation-area size in pixels from the relevant
-    # edge(s); the bottom/top modes additionally require the central
-    # horizontal band (400..880) so vertical scrolls starting mid-
-    # screen don't arm the gesture.
+    # ZONE_PX is the activation-area height in pixels from the relevant
+    # edge(s); the bottom/top modes additionally require the centred
+    # horizontal band (ZONE_W_PX wide) so vertical scrolls starting
+    # mid-screen don't arm the gesture.
+    lo, hi = _center_band()
     if GESTURE_MODE == 'bottom':
-        return 'B' if (sy >= 800 - ZONE_PX and 400 <= sx <= 880) else None
+        return 'B' if (sy >= 800 - ZONE_PX and lo <= sx <= hi) else None
     if GESTURE_MODE == 'top':
-        return 'T' if (sy < ZONE_PX and 400 <= sx <= 880) else None
+        return 'T' if (sy < ZONE_PX and lo <= sx <= hi) else None
     if GESTURE_MODE in ('corners-swipe', 'corners-tap'):
         cx = 'L' if sx < ZONE_PX else ('R' if sx > 1280 - ZONE_PX else None)
         cy = 'T' if sy < ZONE_PX else ('B' if sy > 800 - ZONE_PX else None)
@@ -348,7 +361,8 @@ def menu_zone(sx, sy):
     # strips (middle of the screen vertically) for STEAM / Quick
     # Access, and a top-center strip (swipe down) for the Steam home
     # (main) menu.
-    if sy < ZONE_PX and 400 <= sx <= 880:
+    lo, hi = _center_band()
+    if sy < ZONE_PX and lo <= sx <= hi:
         return 'MT'
     if not (300 <= sy <= 500):
         return None

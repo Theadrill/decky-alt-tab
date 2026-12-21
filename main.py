@@ -65,6 +65,7 @@ class _DaemonManager:
         self.thumb_ttl = 300
         self.gesture = "bottom"
         self.zone_px = 50
+        self.zone_w_px = 480
         self.menu_gestures = True
         self.footer = True
         self.theme = "steam"
@@ -86,7 +87,7 @@ class _DaemonManager:
         return os.path.join(self._settings_dir(), "settings.json")
 
     def _load_settings(self):
-        s = {"enabled": True, "layout": "thumbs", "thumb_ttl": 300, "gesture": "bottom", "zone_px": 50, "menu_gestures": True, "footer": True, "theme": "steam", "theme_override": True, "lang": "en"}
+        s = {"enabled": True, "layout": "thumbs", "thumb_ttl": 300, "gesture": "bottom", "zone_px": 50, "zone_w_px": 480, "menu_gestures": True, "footer": True, "theme": "steam", "theme_override": True, "lang": "en"}
         try:
             with open(self._settings_path()) as f:
                 data = json.load(f)
@@ -110,6 +111,10 @@ class _DaemonManager:
             self.zone_px = max(40, min(260, int(s["zone_px"])))
         except Exception:
             self.zone_px = 50
+        try:
+            self.zone_w_px = max(240, min(1280, int(s.get("zone_w_px", 480))))
+        except Exception:
+            self.zone_w_px = 480
         self.menu_gestures = bool(s["menu_gestures"])
         self.footer = bool(s["footer"])
         self.theme = s["theme"] if s["theme"] in ("steam", "midnight", "green", "purple", "amber", "contrast") else "steam"
@@ -127,6 +132,7 @@ class _DaemonManager:
                         "thumb_ttl": int(self.thumb_ttl),
                         "gesture": self.gesture,
                         "zone_px": int(self.zone_px),
+                        "zone_w_px": int(self.zone_w_px),
                         "menu_gestures": bool(self.menu_gestures),
                         "footer": bool(self.footer),
                         "theme": self.theme,
@@ -275,6 +281,7 @@ class _DaemonManager:
         env["ALTTAB_THUMB_TTL"] = str(int(self.thumb_ttl))
         env["ALTTAB_GESTURE"] = self.gesture
         env["ALTTAB_ZONE_PX"] = str(int(self.zone_px))
+        env["ALTTAB_ZONE_W_PX"] = str(int(self.zone_w_px))
         env["ALTTAB_MENU_GESTURES"] = "1" if self.menu_gestures else "0"
         env["ALTTAB_FOOTER"] = "1" if self.footer else "0"
         env["ALTTAB_THEME"] = self.theme
@@ -299,12 +306,13 @@ class _DaemonManager:
             self._last_start = time.time()
             self._save_settings()
             decky.logger.info(
-                "Alt+Tab Switcher daemon started (pid %s, layout=%s ttl=%s gesture=%s zone=%s menus=%s footer=%s theme=%s override=%s)",
+                "Alt+Tab Switcher daemon started (pid %s, layout=%s ttl=%s gesture=%s zone=%s zone_w=%s menus=%s footer=%s theme=%s override=%s)",
                 self.proc.pid,
                 self.layout,
                 self.thumb_ttl,
                 self.gesture,
                 self.zone_px,
+                self.zone_w_px,
                 self.menu_gestures,
                 self.footer,
                 self.theme,
@@ -352,6 +360,7 @@ class _DaemonManager:
             "thumb_ttl": int(self.thumb_ttl),
             "gesture": self.gesture,
             "zone_px": int(self.zone_px),
+            "zone_w_px": int(self.zone_w_px),
             "menu_gestures": bool(self.menu_gestures),
             "footer": bool(self.footer),
             "theme": self.theme,
@@ -399,7 +408,7 @@ class Plugin:
             _manager.stop()
         return _manager.status()
 
-    async def set_settings(self, layout: str, thumb_ttl: int, gesture: str = "bottom", zone_px: int = 50, menu_gestures: bool = True, lang: str = "en", footer: bool = True, theme: str = "steam", theme_override: bool = True):
+    async def set_settings(self, layout: str, thumb_ttl: int, gesture: str = "bottom", zone_px: int = 50, menu_gestures: bool = True, lang: str = "en", footer: bool = True, theme: str = "steam", theme_override: bool = True, zone_w_px: int = 480):
         if layout in ("list", "thumbs"):
             _manager.layout = layout
         try:
@@ -410,6 +419,10 @@ class Plugin:
             _manager.gesture = gesture
         try:
             _manager.zone_px = max(40, min(260, int(zone_px)))
+        except Exception:
+            pass
+        try:
+            _manager.zone_w_px = max(240, min(1280, int(zone_w_px)))
         except Exception:
             pass
         _manager.menu_gestures = bool(menu_gestures)
