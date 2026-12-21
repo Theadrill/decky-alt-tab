@@ -4,7 +4,8 @@ A Windows-style Alt+Tab window switcher for SteamOS **Game Mode**, with
 live window thumbnails, fixed (non-MRU) list order, and touch/mouse
 support. Hold **Alt**, press **Tab** to cycle, release **Alt** to switch.
 Tapping **Super** opens the same switcher in sticky mode (Enter confirms,
-Esc cancels). A physical keyboard is required.
+Esc cancels); holding the mouse wheel (middle button) for about half a
+second does the same. A physical keyboard is required for Alt+Tab.
 
 ## Screenshots
 
@@ -24,7 +25,10 @@ from the same mechanisms the Steam client itself uses:
   the window is mapped but never painted. Alt+Tab prepends it, and
   gamescope (SteamControlled strategy) paints our window instead of the
   current app. Committing writes the chosen appid first — exactly how
-  the Steam client switches apps from its home menu.
+  the Steam client switches apps from its home menu. The window is
+  sized to the actual output resolution (the internal 1280×800 panel
+  or a docked display at 720p/1080p) and follows dock/undock resizes,
+  so the info bar stays on-screen at any resolution.
 - Colors follow the Steam client's CSS custom properties (accent
   ramp, greyneutral surfaces, text ramp) sampled over CDP, so
   Decky/CSS-Loader themes recolor the switcher too. Glass-style
@@ -43,16 +47,23 @@ from the same mechanisms the Steam client itself uses:
   touch gesture: the daemon watches the FTS3528 multitouch node
   read-only and opens the switcher on an Android/iOS-style edge swipe
   (by default, swipe up from the bottom-center edge; selectable in the
-  menu). It can also open the Steam menus themselves — swipe from the
+  menu). Holding the mouse wheel (middle button) down for ~0.45 s also
+  opens the sticky switcher, like a Super tap; that watch is listen-only
+  too, so a short middle click still reaches the app underneath. It can
+  also open the Steam menus themselves — swipe from the
   middle of the left edge for the main (Steam) menu, down from the
   top-center edge for the Steam home screen, from the middle
   of the right edge for Quick Access — by calling the SteamUI
   `MenuStore` (`OpenMainMenu` / `OpenQuickAccessMenu`) over the local
   CDP endpoint, the same internal API the physical buttons use (no
-  virtual gamepad). Touch gestures need a one-time udev rule so the `deck`
-  user can read the touchscreen node — the node is root:input 0660 by
-  default and logind does not grant `uaccess` ACLs for touchscreens in the
-  gamescope session. The easiest way is from Game Mode itself: when the
+  virtual gamepad). While the switcher is open, **STEAM** (left) and
+  **OPTIONS** (right) buttons anchored at the vertically centred screen
+  sides offer the same destinations without a gesture: tapping one
+  hides the switcher and opens the corresponding Steam menu. Touch
+  gestures and the middle-button hold need one-time udev rules so the
+  `deck` user can read the touchscreen and mouse nodes — both default
+  to root:input 0660 and logind does not grant `uaccess` ACLs for them
+  in the gamescope session. The easiest way is from Game Mode itself: when the
   rule is missing, the plugin settings show a **Create installer** button.
   It creates `GestureMode.desktop` on your Desktop — switch to Desktop
   Mode, run that file, follow the Konsole instructions (it asks for your
@@ -61,13 +72,13 @@ from the same mechanisms the Steam client itself uses:
   alternative (Desktop Mode terminal):
 
   ```sh
-  sudo cp 99-alttab-touch.rules /etc/udev/rules.d/
+  sudo cp 99-alttab-touch.rules 99-alttab-mouse.rules /etc/udev/rules.d/
   sudo udevadm control --reload-rules
   sudo udevadm trigger --subsystem-match=input --action=change
   ```
 
-  The rule makes the node group `deck` (0660). Without it, the
-  gesture simply stays inert (keyboard switching is unaffected); the
+  The rules make the nodes group `deck` (0660). Without them, the
+  gestures simply stay inert (keyboard switching is unaffected); the
   plugin menu reports "touch gesture unavailable" in that case.
   Reinstall the rule after a SteamOS update if the node loses group
   `deck` (`ls -l /dev/input/event*` should show `root deck` for the
@@ -114,7 +125,11 @@ changes.
   down plus the first ~20 px of travel) still reaches the running app
   until the overlay opens; apps with their own edge-swipe actions
   (e.g. a browser's swipe history navigation) may also react — disable
-  those in the app if unwanted.
+  those in the app if unwanted. The middle-button hold is likewise
+  listen-only: a short middle click reaches the app as usual,
+  including middle-click paste of the primary selection in a focused
+  text field (Linux/X11 convention; Chrome has no switch to turn it
+  off).
 - The Steam-menu edge gestures call the SteamUI `MenuStore` over the
   client's local CDP endpoint (an internal API). If Valve changes it
   in a Steam update, those gestures may stop working; Alt+Tab and the
@@ -123,7 +138,10 @@ changes.
   Steam volume OSD is suppressed (the plugin suppresses it while the
   switcher is open); if suppression is unavailable on the running
   Steam build, it falls back to applying the level only on release
-  (finger/button release). The fallback exists because a live send
+  (finger/button release). With a mouse, the wheel over the master
+  strip or an app row adjusts that slider by 1 point per notch
+  (the −/+ buttons step by 5), while the wheel elsewhere in the
+  panel keeps scrolling the app list. The fallback exists because a live send
   makes Steam front its native volume OSD over the switcher
   mid-drag — gamescope has no layer above the focused app for
   third-party windows, so the OSD covers the slider and steals
