@@ -10,6 +10,8 @@ Mechanism (proven on-device):
   gamescope paints OUR window. Tab cycles, release Alt commits by
   writing the chosen appid first, then restoring the rest.
 - Super tap: sticky version of the switcher (Enter commits, Esc cancels).
+- Middle mouse button held (MIDDLE_HOLD_S): same sticky switcher,
+  opened while the button is still down (listen-only, like touch).
 """
 import base64
 import fcntl
@@ -264,6 +266,41 @@ def evdev_worker(path, seen=None):
             except Exception:
                 pass
 
+def is_mouse(path):
+    try:
+        dev = InputDevice(path)
+        caps = dev.capabilities().get(ecodes.EV_KEY, [])
+        dev.close()
+        return (ecodes.BTN_LEFT in caps and ecodes.BTN_MIDDLE in caps
+                and ecodes.KEY_TAB not in caps)
+    except Exception:
+        return False
+
+def mouse_worker(path, seen=None):
+    # Listen-only (no grab): forwards middle-button press/release
+    # as 'MMID' events; everything else keeps flowing to the app.
+    try:
+        try:
+            dev = InputDevice(path)
+        except Exception as e:
+            log('mouse open fail', path, e)
+            return
+        log('mouse listening:', path, dev.name)
+        try:
+            for ev in dev.read_loop():
+                if ev.type == ecodes.EV_KEY and ev.code == ecodes.BTN_MIDDLE:
+                    log('ev', dev.name[:24], 'MMID', ev.value)
+                    ev_queue.put((dev.name, 'MMID', ev.value))
+        except Exception as e:
+            log('mouse loop end', path, e)
+    finally:
+        if seen is not None:
+            seen.discard(path)
+            try:
+                seen.discard(os.path.realpath(path))
+            except Exception:
+                pass
+
 def is_keyboard(path):
     try:
         dev = InputDevice(path)
@@ -292,6 +329,10 @@ def evdev_supervisor():
                 seen.add(path)
                 seen.add(real)
                 threading.Thread(target=evdev_worker, args=(path, seen), daemon=True).start()
+            elif is_mouse(path):
+                seen.add(path)
+                seen.add(real)
+                threading.Thread(target=mouse_worker, args=(path, seen), daemon=True).start()
         time.sleep(5)
 
 # ---------------- touchscreen edge gestures ----------------
@@ -1633,6 +1674,12 @@ alt_devices = set()
 shift_devices = set()
 meta_down_at = None
 meta_other = False
+# Middle-button hold -> sticky switcher (like a Super tap). Short
+# clicks pass through untouched (listen-only: the press/release
+# still reach the app underneath either way).
+MIDDLE_HOLD_S = 0.45
+middle_down_at = None
+middle_fired = False
 _footer_stamp = None
 _footer_refresh_pending = False  # post-flip footer state refresh (see poll_events)
 volume_open = False
@@ -4565,7 +4612,7 @@ cv.bind('<Button-4>', on_canvas_wheel)
 cv.bind('<Button-5>', on_canvas_wheel)
 
 def poll_events():
-    global session, alt_down, shift_down, meta_down_at, meta_other, _footer_stamp, volume_open, _focus_stolen, bt_open, _vol_popup_group, _vol_scroll, wifi_open, cal_open, _steal_giveup, _pending_tap_at, _footer_refresh_pending, SCREEN_W, SCREEN_H
+    global session, alt_down, shift_down, meta_down_at, meta_other, _footer_stamp, volume_open, _focus_stolen, bt_open, _vol_popup_group, _vol_scroll, wifi_open, cal_open, _steal_giveup, _pending_tap_at, _footer_refresh_pending, SCREEN_W, SCREEN_H, middle_down_at, middle_fired
     # Hotplug/resize: follow the real output size (dock/undock)
     # so the canvas and the footer track the visible screen.
     try:
@@ -4577,6 +4624,15 @@ def poll_events():
                 draw(session)
     except Exception:
         pass
+    # Middle-button hold crossed the threshold: open the sticky
+    # switcher now, while the button is still down (like Super).
+    if middle_down_at is not None and not middle_fired:
+        if session is None and time.time() - middle_down_at >= MIDDLE_HOLD_S:
+            middle_fired = True
+            log('middle-button hold %.0fms -> sticky switcher' % ((time.time() - middle_down_at) * 1000))
+            session = Session(sticky=True)
+        elif session is not None:
+            middle_fired = True  # this press started with a session open: consume it
     try:
         while True:
             devname, name, val = ev_queue.get_nowait()
@@ -4604,6 +4660,17 @@ def poll_events():
                         session = Session(sticky=True, via_touch=True)
                     else:
                         log('touch gesture ignored (focused=%s)' % fa)
+                continue
+            # --- middle mouse button: hold opens the sticky switcher
+            # (threshold checked at the top of poll_events); short
+            # clicks do nothing here and pass through to the app.
+            if name == 'MMID':
+                if val == 1:
+                    middle_down_at = time.time()
+                    middle_fired = session is not None
+                elif val == 0:
+                    middle_down_at = None
+                    middle_fired = False
                 continue
             # Any key pressed while Meta is held makes it a chord, not a
             # lone Super tap (compact keyboards send Fn as LMETA).
