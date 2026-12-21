@@ -404,6 +404,7 @@ function Content() {
           </>
         ) : null}
       </PanelSection>
+      {status?.enabled ? (
       <PanelSection title={t.sectionGestures}>
         <PanelSectionRow>
           <DropdownItem
@@ -422,6 +423,7 @@ function Content() {
             onChange={(o) => void applySettings(layout, status?.thumb_ttl ?? 300, o.data as string, zoneValue, menuGestures, footerOn, themeValue, overrideOn)}
           />
         </PanelSectionRow>
+        {!(gesture === "off" && !menuGestures) ? (
         <PanelSectionRow>
           <SliderField
             label={t.areaHeight}
@@ -431,10 +433,11 @@ function Content() {
             max={260}
             step={5}
             showValue={true}
-            disabled={!status?.enabled || (gesture === "off" && !menuGestures)}
+            disabled={!status?.enabled}
             onChange={onZoneChange}
           />
         </PanelSectionRow>
+        ) : null}
         <PanelSectionRow>
           <ToggleField
             label={t.menuSwipes}
@@ -445,6 +448,7 @@ function Content() {
           />
         </PanelSectionRow>
       </PanelSection>
+      ) : null}
     </>
   );
 }
