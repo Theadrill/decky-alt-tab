@@ -242,6 +242,7 @@ function Content() {
         </PanelSectionRow>
         <PanelSectionRow>
           <DropdownItem
+            layout="below"
             label={t.layout}
             rgOptions={[
               { data: "thumbs", label: t.thumbs },
@@ -276,6 +277,7 @@ function Content() {
         </PanelSectionRow>
         <PanelSectionRow>
           <DropdownItem
+            layout="below"
             label={t.themeLabel}
             description={t.themeDesc}
             rgOptions={[
@@ -316,6 +318,7 @@ function Content() {
       <PanelSection title={t.sectionGestures}>
         <PanelSectionRow>
           <DropdownItem
+            layout="below"
             label={t.switcherGesture}
             description={t.switcherGestureDesc}
             rgOptions={[
