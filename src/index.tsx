@@ -387,7 +387,7 @@ function Content() {
             </PanelSectionRow>
             <PanelSectionRow>
               <ButtonItem
-                label={status.touch_installer ? t.touchSetupButtonAgain : t.touchSetupButton}
+                layout="below"
                 onClick={() => showModal(
                   <ConfirmModal
                     strTitle={t.touchModalTitle}
@@ -397,7 +397,9 @@ function Content() {
                     onOK={() => { void createTouchInstaller().then(setStatus).catch(() => {}); }}
                   />
                 )}
-              />
+              >
+                {status.touch_installer ? t.touchSetupButtonAgain : t.touchSetupButton}
+              </ButtonItem>
             </PanelSectionRow>
           </>
         ) : null}
