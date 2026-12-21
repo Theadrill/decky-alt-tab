@@ -35,6 +35,43 @@ wait_close() {
 
 echo "== $MSG_TITLE =="
 echo
+if [ "$LANG_ARG" = "pt" ]; then
+cat <<'EOF'
+Os gestos de toque precisam de uma permissão única para ler a tela
+sensível ao toque. Como o plugin roda sem acesso de administrador, ele
+não pode instalar essa permissão sozinho no Game Mode. É isso que este
+instalador faz, com a sua senha sudo:
+
+  1. Copia a regra de permissão (99-alttab-touch.rules) para
+     /etc/udev/rules.d/
+  2. Recarrega as regras do udev
+  3. Aplica a permissão na tela de toque
+
+Nenhum outro arquivo do sistema é alterado. O ícone
+GestureMode.desktop é mantido: se uma atualização do SteamOS quebrar
+os gestos, execute-o de novo.
+
+Cancelar agora (Ctrl+C) não altera nada.
+EOF
+else
+cat <<'EOF'
+Touch gestures need a one-time permission to read the touchscreen.
+Because the plugin runs without administrator access, it cannot install
+that permission itself in Game Mode. This installer does it for you,
+using your sudo password:
+
+  1. Copies the permission rule (99-alttab-touch.rules) to
+     /etc/udev/rules.d/
+  2. Reloads the udev rules
+  3. Applies the permission to the touchscreen
+
+No other system file is changed. The GestureMode.desktop icon is kept:
+if a SteamOS update breaks touch gestures, just run it again.
+
+Cancelling now (Ctrl+C) changes nothing.
+EOF
+fi
+echo
 if [ ! -f "$RULE_SRC" ]; then
   echo "ERROR: $RULE_SRC not found"
   wait_close
