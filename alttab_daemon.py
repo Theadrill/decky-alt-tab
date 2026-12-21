@@ -1743,6 +1743,8 @@ _vol_expands = {}  # group key -> rect
 _vol_steps = {}  # (kind,key) -> (- rect, + rect)
 _step_hold = None  # (delta, kind, key) while a -/+ button is held
 _step_after = None  # Tk after id of the hold-repeat
+_wheel_vol_at = 0.0  # last wheel volume adjust (burst detection)
+_wheel_flush_after = {}  # (kind, key) -> Tk after id of deferred final send
 _slider_minus = None  # master strip - button rect
 _slider_plus = None  # master strip + button rect
 _vol_back = None  # popup header back-button rect
@@ -2652,6 +2654,47 @@ def _step_start(delta, kind, key):
     _step_apply(delta, kind, key)
     _step_after = root.after(350, _step_tick)
 
+def _wheel_flush(kind, key):
+    """Deferred final send for wheel adjusts: the last notch of a
+    burst can fall inside the 80ms send throttle, leaving the
+    local value ahead of the server (later refreshes/polls would
+    read the old value back and revert a step). Sending the
+    current local value once things settle keeps both in sync."""
+    global _vol_last_send, _vol_last_pct, _vol_pending, _app_last_send, _app_last_pct
+    _wheel_flush_after.pop((kind, key), None)
+    if session is None or not volume_open:
+        return
+    if kind == 'master':
+        # _vol_pending means local-only mode (OSD suppression off):
+        # the final send still happens on panel close (flush_volume).
+        if not _vol_pending and volume_pct is not None and volume_pct != _vol_last_pct:
+            _vol_last_send = time.time()
+            _vol_last_pct = volume_pct
+            _send_volume(volume_pct, volume_muted)
+            log('wheel master volume flushed ->', volume_pct)
+        return
+    if kind == 'group':
+        g = _group_of(key)
+        cur = g['vol'] if g else None
+    else:
+        s = next((s for s in _app_streams if s['id'] == key), None)
+        cur = s['vol'] if s else None
+    if cur is not None:
+        _app_last_send = 0.0  # bypass the drag throttle for the final value
+        _app_last_pct = None
+        _app_drag_apply(kind, key, cur)
+        log('wheel app volume flushed', kind, key, '->', cur)
+
+def _wheel_schedule_flush(kind, key):
+    aid = _wheel_flush_after.get((kind, key))
+    if aid is not None:
+        try:
+            root.after_cancel(aid)
+        except Exception:
+            pass
+    _wheel_flush_after[(kind, key)] = root.after(
+        120, lambda: _wheel_flush(kind, key))
+
 def _apps_poll_worker():
     """While the volume panel is open: refetch the stream list
     every 2s OFF the UI thread and hand snapshots to the main
@@ -2685,6 +2728,8 @@ def _drain_apps():
             streams, snap = _apps_queue.get_nowait()
         except queue.Empty:
             break
+        if _wheel_flush_after:
+            continue  # wheel adjust not sent yet: keep the local values
         if snap != _apps_snapshot:
             _app_streams = streams
             _apps_snapshot = snap
@@ -4509,7 +4554,7 @@ def on_canvas_cursor_motion(event):
         _set_cursor_shown(True)
 
 def on_canvas_wheel(event):
-    global _bt_scroll, _vol_scroll, _wifi_scroll
+    global _bt_scroll, _vol_scroll, _wifi_scroll, _wheel_vol_at
     if session is None:
         return
     log('wheel num=%s at %d,%d bt_open=%s volume_open=%s' % (event.num, event.x, event.y, bt_open, volume_open))
@@ -4543,14 +4588,22 @@ def on_canvas_wheel(event):
         step = -direction * 5  # Button-4 (up) raises, Button-5 lowers
         if _slider_track and _slider_track[0] - 8 <= event.x <= _slider_track[1] + 8 \
                 and _slider_track[2] - 28 <= event.y <= _slider_track[2] + 28:
-            refresh_volume(force=True)
+            # Refresh the base only at burst start (like _step_start):
+            # per-notch forced reads race the send throttle and read
+            # the pre-send value back over the local one.
+            _now = time.time()
+            if _now - _wheel_vol_at > 0.35:
+                refresh_volume(force=True)
+            _wheel_vol_at = _now
             _step_apply(step, 'master', None)
+            _wheel_schedule_flush('master', None)
             log('wheel master volume ->', step)
             return
         for (kind, key), (tx0, tx1, tcy) in list(_vol_tracks.items()):
             if tx0 - 8 <= event.x <= tx1 + 8 \
                     and tcy - VOL_ROW_H // 2 <= event.y <= tcy + VOL_ROW_H // 2:
                 _step_apply(step, kind, key)
+                _wheel_schedule_flush(kind, key)
                 log('wheel app volume', kind, key, '->', step)
                 return
         if _slider_panel and _slider_panel[0] <= event.x <= _slider_panel[2] \
