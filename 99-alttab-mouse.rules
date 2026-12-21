@@ -1,0 +1,7 @@
+# decky-alt-tab: let the deck user read mouse evdev nodes (listen-only)
+# so the daemon can watch for the middle-button hold gesture. Same
+# reasoning as 99-alttab-touch.rules: the nodes default to group
+# "input" mode 0660 and logind does not grant uaccess ACLs for mice
+# in the gamescope session, so mouse nodes are made group "deck"
+# (mode 0660) instead.
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_MOUSE}=="1", GROUP="deck", MODE="0660"
