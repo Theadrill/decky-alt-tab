@@ -68,6 +68,13 @@ LANG = 'pt' if os.environ.get('ALTTAB_LANG', 'en').lower().startswith('pt') else
 # and full-height, 10px apart, with 28px screen-edge margins.
 FOOTER = os.environ.get('ALTTAB_FOOTER', '1') == '1'
 FOOTER_H = 64
+# Canvas size in pixels: the real output size, read from Tk once
+# the root exists and refreshed on hotplug resize (poll_events).
+# Defaults match the Deck panel; docked outputs report other
+# sizes (e.g. 1280x720), where drawing to a fixed 1280x800 canvas
+# clips the bottom footer bar off-screen.
+SCREEN_W = 1280
+SCREEN_H = 800
 # Re-fronting a stolen switcher session (Steam took the front)
 # is DISABLED by default (ALTTAB_REFRONT=1 re-enables): forcing
 # our fake app back to the front every second fought Steam's own
@@ -1052,8 +1059,13 @@ def _make_root():
 
 root = _make_root()
 root.title('AltTabSwitcher')
-root.geometry('1280x800+0+0')
-cv = tk.Canvas(root, width=1280, height=800, bg='#101216', highlightthickness=0)
+try:
+    SCREEN_W = max(320, root.winfo_screenwidth())
+    SCREEN_H = max(240, root.winfo_screenheight())
+except Exception:
+    pass
+root.geometry('%dx%d+0+0' % (SCREEN_W, SCREEN_H))
+cv = tk.Canvas(root, width=SCREEN_W, height=SCREEN_H, bg='#101216', highlightthickness=0)
 cv.pack(fill='both', expand=True)
 # Touch-first UI: gamescope's touchpad emulation turns touches
 # into pointer events and draws the mouse cursor while touching.
@@ -1826,9 +1838,16 @@ def _set_cursor_shown(shown):
 def _switcher_geom(sess):
     """Shared main-panel geometry for draw/scroll/selection."""
     n = len(sess.apps)
+    cap = SWITCHER_MAX_H
+    if FOOTER:
+        # Keep a centred panel clear of the bottom bar even on
+        # shorter outputs (e.g. 720p): the centred panel bottom is
+        # (SCREEN_H + panel_h) / 2, so panel_h must stay below
+        # SCREEN_H - 2 * FOOTER_H to clear the bar.
+        cap = min(cap, max(120, SCREEN_H - 2 * FOOTER_H - 16))
     if LAYOUT != 'thumbs':
         natural = 104 + n * LIST_ROW_H + 30
-        panel_h = min(natural, SWITCHER_MAX_H)
+        panel_h = min(natural, cap)
         return {'kind': 'list', 'panel_h': panel_h,
                 'view_h': max(1, panel_h - 134),
                 'content_h': n * LIST_ROW_H, 'step': LIST_ROW_H,
@@ -1836,7 +1855,7 @@ def _switcher_geom(sess):
     cols = max(1, min(n, 5))
     rows = (n + cols - 1) // cols if n else 0
     natural = 64 + rows * CARD_ROW_H - 12 + 18
-    panel_h = min(natural, SWITCHER_MAX_H)
+    panel_h = min(natural, cap)
     return {'kind': 'thumbs', 'panel_h': panel_h,
             'view_h': max(1, panel_h - 82),
             'content_h': rows * CARD_ROW_H - 12 if rows else 0,
@@ -1875,7 +1894,7 @@ def _close_x_center(g, i, top):
     thumb card's top-right corner hanging slightly outside. `top`
     is the entry's row/card top, as returned by _sw_row_span."""
     if g['kind'] == 'list':
-        return 994, top + LIST_ROW_H // 2
+        return _sw_panel[2] - 46, top + LIST_ROW_H // 2
     cx = _sw_panel[0] + 16 + (i % g['cols']) * (204 + 12)
     return cx + 204 - 12, top + 8
 
@@ -1894,7 +1913,7 @@ def _refresh_sw_vis(g):
             continue
         vis.add(i)
         if g['kind'] == 'list':
-            ROW_RECTS.append((260, top, 1020, bottom, i))
+            ROW_RECTS.append((_sw_panel[0] + 20, top, _sw_panel[2] - 20, bottom, i))
         else:
             cx = _sw_panel[0] + 16 + (i % g['cols']) * (204 + 12)
             ROW_RECTS.append((cx, top, cx + 204, bottom, i))
@@ -2961,7 +2980,7 @@ def _ui_surface_at(x, y):
     (switcher panel, widget panel or footer button). Presses there
     are consumed by the UI, so they earn the haptic feedback; a tap
     on the empty background (which cancels) does not."""
-    if FOOTER and y >= 800 - FOOTER_H:
+    if FOOTER and y >= SCREEN_H - FOOTER_H:
         return any(n in _FOOTER_BUTTONS and x0 <= x <= x1 and y0 <= y <= y1
                    for (x0, y0, x1, y1, n) in FOOTER_RECTS)
     for panel in (_sw_panel, _slider_panel, _bt_panel, _wifi_panel, _cal_panel):
@@ -3029,9 +3048,9 @@ def draw_volume_slider(P):
     W = 800
     ROW_H = VOL_ROW_H
     MAX_VIEW_ROWS = 5
-    x0 = (1280 - W) // 2
+    x0 = (SCREEN_W - W) // 2
     x1 = x0 + W
-    y1 = 800 - FOOTER_H - 16
+    y1 = SCREEN_H - FOOTER_H - 16
     # Current view: grouped apps, or one app's streams (popup).
     groups = _app_groups()
     if _vol_popup_group is not None:
@@ -3076,7 +3095,7 @@ def draw_volume_slider(P):
     _vol_rows = []
     _vol_vis = set()
     if not defs:
-        cv.create_text(640, content_top + ROW_H // 2, text=STR['vol_no_apps'],
+        cv.create_text(SCREEN_W // 2, content_top + ROW_H // 2, text=STR['vol_no_apps'],
                        fill=P['text_muted'], font=FOOTER_FONT, anchor='center')
     for i, (kind, key, label, vol, muted, expandable) in enumerate(defs):
         _draw_vol_row(P, i, content_top + i * ROW_H - _vol_scroll, x0, x1,
@@ -3210,7 +3229,7 @@ def _refresh_vol_vis():
     global _vol_vis, _vol_rows, _vol_tracks, _vol_mutes, _vol_expands, _vol_steps
     ct, cb = _vol_view
     W = _vol_menu_w
-    x0 = (1280 - W) // 2
+    x0 = (SCREEN_W - W) // 2
     x1 = x0 + W
     vis = set()
     rows, tracks, mutes, expands, steps = [], {}, {}, {}, {}
@@ -3298,16 +3317,16 @@ def draw_bluetooth_panel(P):
     _bt_scroll = _clamp_scroll(_bt_scroll, content_h, view_h)
     BUTTON_H = 56
     panel_h = HEADER_H + view_h + 12 + BUTTON_H + 12
-    x0 = (1280 - W) // 2
+    x0 = (SCREEN_W - W) // 2
     x1 = x0 + W
-    y1 = 800 - FOOTER_H - 16
+    y1 = SCREEN_H - FOOTER_H - 16
     y0 = y1 - panel_h
     _bt_panel = (x0, y0, x1, y1)
     content_top = y0 + HEADER_H
     content_bottom = content_top + view_h
     cv.create_rectangle(x0, y0, x1, y1, fill=P['panel'], outline=P['panel_edge'], width=3)
     if not devs:
-        cv.create_text(640, content_top + ROW_H // 2, text=STR['bt_none'],
+        cv.create_text(SCREEN_W // 2, content_top + ROW_H // 2, text=STR['bt_none'],
                        fill=P['text_muted'], font=FOOTER_FONT, anchor='center')
     for i, dev in enumerate(devs):
         name, addr, connected = dev
@@ -3357,7 +3376,7 @@ def draw_bluetooth_panel(P):
     _bt_button = (x0 + 12, by0, x1 - 12, by0 + BUTTON_H)
     cv.create_rectangle(_bt_button[0], by0, _bt_button[2], by0 + BUTTON_H,
                         fill=_mix(P['accent'], P['panel'], 0.22), outline=P['accent'], width=2)
-    cv.create_text(640, by0 + BUTTON_H // 2,
+    cv.create_text(SCREEN_W // 2, by0 + BUTTON_H // 2,
                    text=fit_text('+  ' + STR['bt_new_device'], W - 64, PANEL_FONT),
                    fill=P['text_title'], font=('Sans', 20, 'bold'), anchor='center')
     cv.create_rectangle(x0, y0, x1, y1, outline=P['panel_edge'], width=3)
@@ -3406,7 +3425,7 @@ def draw_cal_panel(P):
     panel_h = TOP_H if _cal_collapsed else TOP_H + MONTH_H + WD_H + 6 * CELL + 14
     x0 = 16
     x1 = x0 + W
-    y1 = 800 - FOOTER_H - 16
+    y1 = SCREEN_H - FOOTER_H - 16
     y0 = y1 - panel_h
     _cal_panel = (x0, y0, x1, y1)
     cv.create_rectangle(x0, y0, x1, y1, fill=P['panel'], outline=P['panel_edge'], width=3)
@@ -3509,16 +3528,16 @@ def draw_wifi_panel(P):
     _wifi_scroll = _clamp_scroll(_wifi_scroll, content_h, view_h)
     BUTTON_H = 56
     panel_h = HEADER_H + view_h + 12 + BUTTON_H + 12
-    x0 = (1280 - W) // 2
+    x0 = (SCREEN_W - W) // 2
     x1 = x0 + W
-    y1 = 800 - FOOTER_H - 16
+    y1 = SCREEN_H - FOOTER_H - 16
     y0 = y1 - panel_h
     _wifi_panel = (x0, y0, x1, y1)
     content_top = y0 + HEADER_H
     content_bottom = content_top + view_h
     cv.create_rectangle(x0, y0, x1, y1, fill=P['panel'], outline=P['panel_edge'], width=3)
     if not nets:
-        cv.create_text(640, content_top + ROW_H // 2, text=STR['wifi_none'],
+        cv.create_text(SCREEN_W // 2, content_top + ROW_H // 2, text=STR['wifi_none'],
                        fill=P['text_muted'], font=FOOTER_FONT, anchor='center')
     for i, net in enumerate(nets):
         name, connected = net['name'], net['conn']
@@ -3566,7 +3585,7 @@ def draw_wifi_panel(P):
     _wifi_button = (x0 + 12, by0, x1 - 12, by0 + BUTTON_H)
     cv.create_rectangle(_wifi_button[0], by0, _wifi_button[2], by0 + BUTTON_H,
                         fill=_mix(P['accent'], P['panel'], 0.22), outline=P['accent'], width=2)
-    cv.create_text(640, by0 + BUTTON_H // 2,
+    cv.create_text(SCREEN_W // 2, by0 + BUTTON_H // 2,
                    text=fit_text('+  ' + STR['wifi_new'], W - 64, PANEL_FONT),
                    fill=P['text_title'], font=('Sans', 20, 'bold'), anchor='center')
     cv.create_rectangle(x0, y0, x1, y1, outline=P['panel_edge'], width=3)
@@ -3638,7 +3657,7 @@ def draw_footer(P, cache_only=False):
     widget states come from memory only, so the ~130ms of system
     reads (wpctl/bluetoothctl/nmcli) never delay the flip; the
     one-shot refresh in poll_events repaints right after."""
-    px0, px1, panel_bottom = 0, 1280, 800
+    px0, px1, panel_bottom = 0, SCREEN_W, SCREEN_H
     global _footer_stamp
     _footer_stamp = time.strftime('%Y%m%d%H%M')
     FOOTER_RECTS.clear()
@@ -3785,9 +3804,9 @@ def draw(sess, footer_cache_only=False):
     ROW_RECTS.clear()
     SW_X_RECTS.clear()
     cv.delete('all')
-    cv.create_rectangle(0, 0, 1280, 800, fill=P['bg'])
+    cv.create_rectangle(0, 0, SCREEN_W, SCREEN_H, fill=P['bg'])
     if not sess.apps:
-        cv.create_text(640, 400, text=STR['empty'], fill=P['text_muted'], font=('Sans', 24))
+        cv.create_text(SCREEN_W // 2, SCREEN_H // 2, text=STR['empty'], fill=P['text_muted'], font=('Sans', 24))
         if FOOTER:
             draw_footer(P, cache_only=footer_cache_only)
         if volume_open:
@@ -3808,11 +3827,12 @@ def draw(sess, footer_cache_only=False):
         g = _switcher_geom(sess)
         panel_h, view_h, content_h = g['panel_h'], g['view_h'], g['content_h']
         sess.scroll = _clamp_scroll(getattr(sess, 'scroll', 0), content_h, view_h)
-        y0 = (800 - panel_h) // 2
-        _sw_panel = (240, y0, 1040, y0 + panel_h)
+        y0 = (SCREEN_H - panel_h) // 2
+        px0 = (SCREEN_W - 800) // 2
+        _sw_panel = (px0, y0, px0 + 800, y0 + panel_h)
         content_top = y0 + 104
         content_bottom = content_top + view_h
-        cv.create_rectangle(240, y0, 1040, y0 + panel_h, fill=P['panel'], outline=P['panel_edge'], width=3)
+        cv.create_rectangle(px0, y0, px0 + 800, y0 + panel_h, fill=P['panel'], outline=P['panel_edge'], width=3)
         for i, appid in enumerate(sess.apps):
             y = content_top + i * row_h + row_h // 2 - sess.scroll
             # All rows are created (tagged) even when offscreen —
@@ -3823,19 +3843,19 @@ def draw(sess, footer_cache_only=False):
             rtag = ('swcontent', 'swrow%d' % i)
             visible = y - 26 >= content_top and y + 26 <= content_bottom
             if i == sess.sel:
-                cv.create_rectangle(260, y - 26, 1020, y + 26, fill=P['sel_row'], outline='', tag=rtag)
+                cv.create_rectangle(px0 + 20, y - 26, px0 + 780, y + 26, fill=P['sel_row'], outline='', tag=rtag)
             img = sess.images.get(appid)
             if img is not None:
-                cv.create_text(268, y, text=('▸' if i == sess.sel else ''), fill=fg, font=('Sans', 22), anchor='w', tag=rtag)
-                cv.create_image(318, y, image=img, anchor='center', tag=rtag)
-                tx = 352
-                label = fit_text(name, 1020 - tx - 52)
+                cv.create_text(px0 + 28, y, text=('▸' if i == sess.sel else ''), fill=fg, font=('Sans', 22), anchor='w', tag=rtag)
+                cv.create_image(px0 + 78, y, image=img, anchor='center', tag=rtag)
+                tx = px0 + 112
+                label = fit_text(name, px0 + 780 - tx - 52)
             else:
-                tx = 300
+                tx = px0 + 60
                 marker = '▸ ' if i == sess.sel else '  '
-                label = fit_text(marker + name, 1020 - tx - 52)
+                label = fit_text(marker + name, px0 + 780 - tx - 52)
             if visible:
-                ROW_RECTS.append((260, y - 26, 1020, y + 26, i))
+                ROW_RECTS.append((px0 + 20, y - 26, px0 + 780, y + 26, i))
             cv.create_text(tx, y, text=label, fill=fg, font=('Sans', 22), anchor='w', tag=rtag)
             if _app_closable(appid):
                 draw_close_x(*_close_x_center(g, i, y - row_h // 2), i, rtag, hit=visible)
@@ -3845,12 +3865,12 @@ def draw(sess, footer_cache_only=False):
             if i not in _sw_vis:
                 cv.itemconfigure('swrow%d' % i, state='hidden')
         if content_h > view_h:
-            _sw_thumb = draw_scrollbar(1022, content_top + 4, 1034, content_bottom - 4,
+            _sw_thumb = draw_scrollbar(px0 + 782, content_top + 4, px0 + 794, content_bottom - 4,
                                        sess.scroll, content_h, view_h, P)
         else:
             _sw_thumb = None
-        cv.create_rectangle(240, y0, 1040, y0 + panel_h, outline=P['panel_edge'], width=3)
-        cv.create_text(640, y0 + 45, text=draw_title_text(sess, 768), fill=P['text_title'], font=TITLE_FONT)
+        cv.create_rectangle(px0, y0, px0 + 800, y0 + panel_h, outline=P['panel_edge'], width=3)
+        cv.create_text(SCREEN_W // 2, y0 + 45, text=draw_title_text(sess, 768), fill=P['text_title'], font=TITLE_FONT)
         if FOOTER:
             draw_footer(P, cache_only=footer_cache_only)
         if volume_open:
@@ -3870,8 +3890,8 @@ def draw(sess, footer_cache_only=False):
     panel_w = cols * CARD_W + (cols - 1) * GAP + 32
     panel_h, view_h, content_h = g['panel_h'], g['view_h'], g['content_h']
     sess.scroll = _clamp_scroll(getattr(sess, 'scroll', 0), content_h, view_h)
-    px = (1280 - panel_w) // 2
-    py = (800 - panel_h) // 2
+    px = (SCREEN_W - panel_w) // 2
+    py = (SCREEN_H - panel_h) // 2
     _sw_panel = (px, py, px + panel_w, py + panel_h)
     content_top = py + 64
     content_bottom = content_top + view_h
@@ -3931,7 +3951,7 @@ def draw(sess, footer_cache_only=False):
     else:
         _sw_thumb = None
     cv.create_rectangle(px, py, px + panel_w, py + panel_h, outline=P['panel_edge'], width=3)
-    cv.create_text(640, py + 32, text=draw_title_text(sess, panel_w - 24), fill=P['text_title'], font=TITLE_FONT)
+    cv.create_text(SCREEN_W // 2, py + 32, text=draw_title_text(sess, panel_w - 24), fill=P['text_title'], font=TITLE_FONT)
     if FOOTER:
         draw_footer(P, cache_only=footer_cache_only)
     if volume_open:
@@ -4206,7 +4226,7 @@ def on_canvas_click(event):
                         draw(session)
                         return
             return
-    if FOOTER and event.y >= 800 - FOOTER_H:
+    if FOOTER and event.y >= SCREEN_H - FOOTER_H:
         # The bottom bar is its own touch zone: taps on widgets
         # there are consumed, never a cancel/commit of the
         # switcher session. The volume widget toggles its slider.
@@ -4545,7 +4565,18 @@ cv.bind('<Button-4>', on_canvas_wheel)
 cv.bind('<Button-5>', on_canvas_wheel)
 
 def poll_events():
-    global session, alt_down, shift_down, meta_down_at, meta_other, _footer_stamp, volume_open, _focus_stolen, bt_open, _vol_popup_group, _vol_scroll, wifi_open, cal_open, _steal_giveup, _pending_tap_at, _footer_refresh_pending
+    global session, alt_down, shift_down, meta_down_at, meta_other, _footer_stamp, volume_open, _focus_stolen, bt_open, _vol_popup_group, _vol_scroll, wifi_open, cal_open, _steal_giveup, _pending_tap_at, _footer_refresh_pending, SCREEN_W, SCREEN_H
+    # Hotplug/resize: follow the real output size (dock/undock)
+    # so the canvas and the footer track the visible screen.
+    try:
+        nw, nh = root.winfo_width(), root.winfo_height()
+        if nw > 50 and nh > 50 and (nw, nh) != (SCREEN_W, SCREEN_H):
+            SCREEN_W, SCREEN_H = nw, nh
+            log('screen size -> %dx%d' % (nw, nh))
+            if session is not None:
+                draw(session)
+    except Exception:
+        pass
     try:
         while True:
             devname, name, val = ev_queue.get_nowait()
