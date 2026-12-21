@@ -381,7 +381,7 @@ function Content() {
         {status && (status.gesture !== "off" || status.menu_gestures) && !status.touch_ok ? (
           <>
             <PanelSectionRow>
-              <div style={{ opacity: 0.85, fontSize: "0.85em", whiteSpace: "pre-wrap" }}>
+              <div style={{ opacity: 0.85, fontSize: "0.85em", whiteSpace: "pre-wrap", textAlign: "justify" }}>
                 {status.touch_installer ? t.touchSetupCreated : t.touchSetupDesc}
               </div>
             </PanelSectionRow>
