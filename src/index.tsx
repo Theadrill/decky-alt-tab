@@ -1,5 +1,5 @@
 import { definePlugin, callable } from "@decky/api";
-import { DropdownItem, PanelSection, PanelSectionRow, SliderField, ToggleField } from "@decky/ui";
+import { ButtonItem, ConfirmModal, DropdownItem, PanelSection, PanelSectionRow, SliderField, ToggleField, showModal } from "@decky/ui";
 import { useEffect, useRef, useState } from "react";
 import { FaExchangeAlt } from "react-icons/fa";
 
@@ -17,12 +17,14 @@ interface Status {
   theme_override: boolean;
   lang: string;
   touch_ok: boolean;
+  touch_installer: boolean;
   error: string;
 }
 
 const getStatus = callable<[], Status>("get_status");
 const setEnabled = callable<[enabled: boolean], Status>("set_enabled");
 const setSettings = callable<[layout: string, thumb_ttl: number, gesture: string, zone_px: number, menu_gestures: boolean, lang: string, footer: boolean, theme: string, theme_override: boolean], Status>("set_settings");
+const createTouchInstaller = callable<[], Status>("create_touch_installer");
 
 // Locale: en-US (default) or pt-BR, from the Steam client's language
 // as seen by the SharedJSContext (navigator.language, e.g. "pt-BR").
@@ -74,7 +76,14 @@ const STR = {
     loading: "Loading backend status…",
     disabled: "Disabled",
     running: (pid: number) => `Running (PID ${pid})`,
-    touchWarn: " — touch gestures unavailable (udev rule missing, see README)",
+    touchSetupDesc: "Tap the button below to generate the touch-gestures installer, run GestureMode.desktop in Desktop Mode, and follow the instructions. Keep that file — run it again if an update breaks touch gestures.",
+    touchSetupButton: "Create installer",
+    touchSetupButtonAgain: "Create installer again",
+    touchSetupCreated: "Installer created on the Desktop. Switch to Desktop Mode and run GestureMode.desktop.",
+    touchModalTitle: "Create touch-gestures installer?",
+    touchModalBody: "Touch gestures need a one-time permission to read the touchscreen. Because this plugin runs without administrator access, it cannot install that permission itself in Game Mode.\n\nContinuing only creates GestureMode.desktop on your Desktop — nothing is installed yet.\n\nThen, in Desktop Mode, run that file, follow the instructions in the terminal, and enter your password when asked. When you return to Game Mode, the gestures should work and this notice will disappear.\n\nCancel changes nothing.",
+    touchModalOK: "Create installer",
+    touchModalCancel: "Cancel",
     notRunning: "Enabled but daemon not running",
     lastError: (e: string) => ` (last error: ${e})`,
     dashError: (e: string) => ` — ${e}`,
@@ -121,7 +130,14 @@ const STR = {
     loading: "Carregando status do backend…",
     disabled: "Desativado",
     running: (pid: number) => `Rodando (PID ${pid})`,
-    touchWarn: " — gestos de toque indisponíveis (faltando a regra udev, veja o README)",
+    touchSetupDesc: "Toque no botão abaixo para gerar o instalador dos gestos de toque, execute o arquivo GestureMode.desktop no modo Desktop e siga as instruções. Mantenha esse arquivo — execute de novo se uma atualização quebrar os gestos de toque.",
+    touchSetupButton: "Gerar instalador",
+    touchSetupButtonAgain: "Gerar instalador novamente",
+    touchSetupCreated: "Instalador criado na Área de Trabalho. Mude para o Modo Desktop e execute o GestureMode.desktop.",
+    touchModalTitle: "Criar instalador dos gestos de toque?",
+    touchModalBody: "Os gestos de toque precisam de uma permissão única para ler a tela sensível ao toque. Como o plugin roda sem acesso de administrador, ele não pode instalar essa permissão sozinho no Game Mode.\n\nSe você continuar, vamos apenas criar o arquivo GestureMode.desktop na sua Área de Trabalho. Nada será instalado agora.\n\nDepois, no Modo Desktop, abra esse arquivo, siga as instruções no terminal e digite sua senha quando for pedida. Ao voltar ao Game Mode, os gestos devem funcionar e este aviso some.\n\nCancelar não altera nada.",
+    touchModalOK: "Criar instalador",
+    touchModalCancel: "Cancelar",
     notRunning: "Ativado, mas o daemon não está rodando",
     lastError: (e: string) => ` (último erro: ${e})`,
     dashError: (e: string) => ` — ${e}`,
@@ -358,11 +374,33 @@ function Content() {
               : !status.enabled
                 ? t.disabled + (status.error ? t.lastError(status.error) : "")
                 : status.running
-                  ? t.running(status.pid) +
-                    ((status.gesture !== "off" || status.menu_gestures) && !status.touch_ok ? t.touchWarn : "")
+                  ? t.running(status.pid)
                   : t.notRunning + (status.error ? t.dashError(status.error) : "")}
           </div>
         </PanelSectionRow>
+        {status && (status.gesture !== "off" || status.menu_gestures) && !status.touch_ok ? (
+          <>
+            <PanelSectionRow>
+              <div style={{ opacity: 0.85, fontSize: "0.85em", whiteSpace: "pre-wrap" }}>
+                {status.touch_installer ? t.touchSetupCreated : t.touchSetupDesc}
+              </div>
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <ButtonItem
+                label={status.touch_installer ? t.touchSetupButtonAgain : t.touchSetupButton}
+                onClick={() => showModal(
+                  <ConfirmModal
+                    strTitle={t.touchModalTitle}
+                    strDescription={t.touchModalBody}
+                    strOKButtonText={t.touchModalOK}
+                    strCancelButtonText={t.touchModalCancel}
+                    onOK={() => { void createTouchInstaller().then(setStatus).catch(() => {}); }}
+                  />
+                )}
+              />
+            </PanelSectionRow>
+          </>
+        ) : null}
       </PanelSection>
       <PanelSection title={t.sectionGestures}>
         <PanelSectionRow>

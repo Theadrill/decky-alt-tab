@@ -49,10 +49,16 @@ from the same mechanisms the Steam client itself uses:
   of the right edge for Quick Access — by calling the SteamUI
   `MenuStore` (`OpenMainMenu` / `OpenQuickAccessMenu`) over the local
   CDP endpoint, the same internal API the physical buttons use (no
-  virtual gamepad). This needs a one-time udev rule so the `deck` user can read
-  the touchscreen node — the node is root:input 0660 by default and
-  logind does not grant `uaccess` ACLs for touchscreens in the
-  gamescope session:
+  virtual gamepad). Touch gestures need a one-time udev rule so the `deck`
+  user can read the touchscreen node — the node is root:input 0660 by
+  default and logind does not grant `uaccess` ACLs for touchscreens in the
+  gamescope session. The easiest way is from Game Mode itself: when the
+  rule is missing, the plugin settings show a **Create installer** button.
+  It creates `GestureMode.desktop` on your Desktop — switch to Desktop
+  Mode, run that file, follow the Konsole instructions (it asks for your
+  sudo password), then return to Game Mode. Keep the file: if a SteamOS
+  update breaks touch gestures later, just run it again. Manual
+  alternative (Desktop Mode terminal):
 
   ```sh
   sudo cp 99-alttab-touch.rules /etc/udev/rules.d/

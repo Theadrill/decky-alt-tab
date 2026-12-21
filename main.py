@@ -4,6 +4,7 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 
 import decky
 
@@ -192,6 +193,55 @@ class _DaemonManager:
                 continue
         return False
 
+    # -- touch installer launcher --------------------------------------------
+    def _desktop_dir(self):
+        xdg = os.environ.get("XDG_DESKTOP_DIR")
+        if xdg:
+            return Path(xdg).expanduser()
+        return Path.home() / "Desktop"
+
+    def _touch_installer_path(self):
+        return self._desktop_dir() / "GestureMode.desktop"
+
+    def create_touch_installer(self):
+        """Write ~/Desktop/GestureMode.desktop (a user-level file only).
+        Nothing privileged happens here: the launcher opens Konsole in
+        Desktop Mode, where its script installs the bundled udev rule
+        with sudo. The launcher is kept after success so it can simply
+        be re-run if a SteamOS update drops the rule again."""
+        script = Path(__file__).resolve().parent / "install_touch_gestures.sh"
+        if not script.is_file():
+            raise FileNotFoundError(f"installer script missing: {script}")
+        desktop = self._desktop_dir()
+        desktop.mkdir(parents=True, exist_ok=True)
+        if self.lang == "pt":
+            name = "Ativar gestos de toque (Alt+Tab)"
+            comment = "Reinstala a permissão da tela de toque. Execute de novo se uma atualização quebrar os gestos."
+        else:
+            name = "Enable Alt+Tab touch gestures"
+            comment = "Reinstalls the touchscreen permission. Run again if an update breaks touch gestures."
+        content = (
+            "[Desktop Entry]\n"
+            "Type=Application\n"
+            f"Name={name}\n"
+            f"Comment={comment}\n"
+            "Exec=/usr/bin/konsole -e /bin/bash "
+            f'"{script}" {self.lang}\n'
+            "Icon=utilities-terminal\n"
+            "Terminal=false\n"
+            "Categories=Utility;\n"
+        )
+        target = self._touch_installer_path()
+        tmp = target.with_suffix(".tmp")
+        tmp.write_text(content, encoding="utf-8")
+        tmp.chmod(0o755)
+        tmp.replace(target)
+        try:
+            script.chmod(0o755)
+        except OSError:
+            pass
+        decky.logger.info("touch installer launcher created: %s", target)
+
     # -- lifecycle ------------------------------------------------------------
     def _watchdog(self):
         # Respawn the daemon if it died while enabled (e.g. it was
@@ -308,6 +358,7 @@ class _DaemonManager:
             "theme_override": bool(self.theme_override),
             "lang": self.lang,
             "touch_ok": self._touch_ok(),
+            "touch_installer": self._touch_installer_path().is_file(),
             "error": self.last_error,
         }
 
@@ -331,6 +382,14 @@ class Plugin:
         _manager.stop(save_pref=False)
 
     async def get_status(self):
+        return _manager.status()
+
+    async def create_touch_installer(self):
+        try:
+            _manager.create_touch_installer()
+        except Exception as e:
+            decky.logger.warning("touch installer creation failed: %s", e)
+            _manager.last_error = f"touch installer: {e}"
         return _manager.status()
 
     async def set_enabled(self, enabled: bool):
