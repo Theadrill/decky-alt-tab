@@ -227,7 +227,7 @@ class _DaemonManager:
             f"Comment={comment}\n"
             "Exec=/usr/bin/konsole -e /bin/bash "
             f'"{script}" {self.lang}\n'
-            "Icon=utilities-terminal\n"
+            "Icon=steamdeck-gaming-return\n"
             "Terminal=false\n"
             "Categories=Utility;\n"
         )
