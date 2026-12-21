@@ -378,7 +378,7 @@ function Content() {
                   : t.notRunning + (status.error ? t.dashError(status.error) : "")}
           </div>
         </PanelSectionRow>
-        {status && (status.gesture !== "off" || status.menu_gestures) && !status.touch_ok ? (
+        {status?.enabled && (status.gesture !== "off" || status.menu_gestures) && !status.touch_ok ? (
           <>
             <PanelSectionRow>
               <div style={{ opacity: 0.85, fontSize: "0.85em", whiteSpace: "pre-wrap", textAlign: "justify" }}>
@@ -404,7 +404,7 @@ function Content() {
           </>
         ) : null}
       </PanelSection>
-      {status?.enabled ? (
+      {status?.enabled && status.touch_ok ? (
       <PanelSection title={t.sectionGestures}>
         <PanelSectionRow>
           <DropdownItem
