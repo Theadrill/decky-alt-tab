@@ -4582,10 +4582,10 @@ def on_canvas_wheel(event):
                 draw(session)
         return
     if volume_open:
-        # Wheel over a track adjusts that slider (5 points/notch,
-        # same step as the -/+ buttons); elsewhere in the panel
+        # Wheel over a track adjusts that slider (1 point/notch,
+        # finer than the -/+ buttons' 5); elsewhere in the panel
         # the wheel keeps scrolling the app list below.
-        step = -direction * 5  # Button-4 (up) raises, Button-5 lowers
+        step = -direction  # Button-4 (up) raises, Button-5 lowers
         if _slider_track and _slider_track[0] - 8 <= event.x <= _slider_track[1] + 8 \
                 and _slider_track[2] - 28 <= event.y <= _slider_track[2] + 28:
             # Refresh the base only at burst start (like _step_start):
