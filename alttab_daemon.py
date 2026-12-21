@@ -657,6 +657,14 @@ def open_steam_wifi():
     threading.Thread(target=_cdp_open_steam_settings, args=('Internet',),
                      daemon=True).start()
 
+def open_steam_menu(which):
+    """Side menu button tap: close our session (restoring the app
+    that was front), then open the corresponding Steam menu — the
+    same destinations as the edge-swipe menu gestures."""
+    if session is not None:
+        end_session(commit=False)
+    threading.Thread(target=cdp_open_menu, args=(which,), daemon=True).start()
+
 # ---------------- Steam theme palette ----------------
 # The switcher follows the Steam client's CSS custom properties (the
 # same variables Decky/CSS-Loader themes override: accent ramp,
@@ -1760,6 +1768,10 @@ SW_X_RECTS = []  # (x0, y0, x1, y1, idx) close-X touch targets per visible card/
 SW_X_HIT = 24  # close-X touch target half-size (48x48: Material dp minimum)
 _sw_x_pending = None  # idx awaiting the second tap (confirmation)
 FOOTER_RECTS = []  # (x0, y0, x1, y1, widget name) touch targets in the bottom bar
+MENU_BTN_RECTS = []  # (x0, y0, x1, y1, 'MAIN'|'QA') side menu buttons
+MENU_BTN_W = 104
+MENU_BTN_H = 56
+MENU_BTN_MARGIN = 12
 
 # --- scrolling (panels are capped in height, close to their
 # typical sizes, and scroll by mouse wheel / touch drag) ---
@@ -3033,6 +3045,9 @@ def _ui_surface_at(x, y):
     for panel in (_sw_panel, _slider_panel, _bt_panel, _wifi_panel, _cal_panel):
         if panel and panel[0] <= x <= panel[2] and panel[1] <= y <= panel[3]:
             return True
+    for (x0, y0, x1, y1, _which) in MENU_BTN_RECTS:
+        if x0 <= x <= x1 and y0 <= y <= y1:
+            return True
     return False
 
 def draw_placeholder_wifi(cx, fy, color):
@@ -3845,6 +3860,22 @@ def draw_close_x(cx, cy, idx, tag, hit=True):
         SW_X_RECTS.append((cx - SW_X_HIT, cy - SW_X_HIT,
                            cx + SW_X_HIT, cy + SW_X_HIT, idx))
 
+def draw_menu_buttons(P):
+    """STEAM (left) / OPTIONS (right) buttons anchored at the
+    screen sides, vertically centred. Tapping one hides our UI
+    and opens the corresponding Steam menu (see open_steam_menu)
+    — the button equivalent of the edge-swipe menu gestures."""
+    MENU_BTN_RECTS.clear()
+    cy = SCREEN_H // 2
+    y0, y1 = cy - MENU_BTN_H // 2, cy + MENU_BTN_H // 2
+    for label, which, x0 in (('STEAM', 'MAIN', MENU_BTN_MARGIN),
+                             ('OPTIONS', 'QA', SCREEN_W - MENU_BTN_MARGIN - MENU_BTN_W)):
+        x1 = x0 + MENU_BTN_W
+        MENU_BTN_RECTS.append((x0, y0, x1, y1, which))
+        cv.create_rectangle(x0, y0, x1, y1, fill=P['panel'], outline=P['accent'], width=2)
+        cv.create_text((x0 + x1) // 2, cy, text=label, fill=P['text_name'],
+                       font=('Sans', 16, 'bold'), anchor='center')
+
 def draw(sess, footer_cache_only=False):
     global _sw_panel, _sw_thumb, _sw_view, _sw_vis
     P = sess.palette
@@ -3856,6 +3887,7 @@ def draw(sess, footer_cache_only=False):
         cv.create_text(SCREEN_W // 2, SCREEN_H // 2, text=STR['empty'], fill=P['text_muted'], font=('Sans', 24))
         if FOOTER:
             draw_footer(P, cache_only=footer_cache_only)
+        draw_menu_buttons(P)
         if volume_open:
             draw_volume_slider(P)
         if bt_open:
@@ -3920,6 +3952,7 @@ def draw(sess, footer_cache_only=False):
         cv.create_text(SCREEN_W // 2, y0 + 45, text=draw_title_text(sess, 768), fill=P['text_title'], font=TITLE_FONT)
         if FOOTER:
             draw_footer(P, cache_only=footer_cache_only)
+        draw_menu_buttons(P)
         if volume_open:
             draw_volume_slider(P)
         if bt_open:
@@ -4001,6 +4034,7 @@ def draw(sess, footer_cache_only=False):
     cv.create_text(SCREEN_W // 2, py + 32, text=draw_title_text(sess, panel_w - 24), fill=P['text_title'], font=TITLE_FONT)
     if FOOTER:
         draw_footer(P, cache_only=footer_cache_only)
+    draw_menu_buttons(P)
     if volume_open:
         draw_volume_slider(P)
     if bt_open:
@@ -4355,6 +4389,14 @@ def on_canvas_click(event):
             if _footer_pressed == name:
                 draw(session)
         return
+    # Side menu buttons (STEAM left / OPTIONS right, vertically
+    # centred): hide our UI and open the Steam menu instead of
+    # cancelling/committing the switcher.
+    for (x0, y0, x1, y1, which) in MENU_BTN_RECTS:
+        if x0 <= event.x <= x1 and y0 <= event.y <= y1:
+            log('touch menu button ->', which)
+            open_steam_menu(which)
+            return
     g = _switcher_geom(session)
     scrollable = g['content_h'] > g['view_h']
     # Close-X targets take priority over opening the entry: the
