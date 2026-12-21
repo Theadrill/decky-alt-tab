@@ -26,18 +26,31 @@ const setSettings = callable<[layout: string, thumb_ttl: number, gesture: string
 
 // Locale: en-US (default) or pt-BR, from the Steam client's language
 // as seen by the SharedJSContext (navigator.language, e.g. "pt-BR").
+// The settings panel can override it per plugin (stored in localStorage),
+// so the UI language can be changed without restarting the Steam client.
 type Locale = "en" | "pt";
-function detectLocale(): Locale {
+const LANG_KEY = "decky-alt-tab-lang-override";
+function clientLocale(): Locale {
   try {
     return (navigator.language || "").toLowerCase().startsWith("pt") ? "pt" : "en";
   } catch {
     return "en";
   }
 }
-
+function storedOverride(): string {
+  try {
+    return localStorage.getItem(LANG_KEY) || "auto";
+  } catch {
+    return "auto";
+  }
+}
 const STR = {
   en: {
     sectionGestures: "Touch gestures",
+    langLabel: "Language",
+    optAuto: "Auto (Steam client)",
+    optEn: "English",
+    optPt: "Português",
     enableLabel: "Enable Alt+Tab switcher",
     enableDesc:
       "Hold Alt, Tab to cycle, release Alt to switch. Super opens the switcher too.",
@@ -81,6 +94,10 @@ const STR = {
   },
   pt: {
     sectionGestures: "Gestos de toque",
+    langLabel: "Idioma",
+    optAuto: "Automático (cliente Steam)",
+    optEn: "English",
+    optPt: "Português",
     enableLabel: "Ativar o Alt+Tab Switcher",
     enableDesc:
       "Segure o Alt, Tab para alternar, solte o Alt para trocar. O Super também abre o switcher.",
@@ -134,8 +151,9 @@ const STR = {
 // menus through the SteamUI MenuStore over CDP. This frontend only
 // exposes the settings.
 function Content() {
-  const t = STR[detectLocale()];
-  const loc = detectLocale();
+  const [langOverride, setLangOverride] = useState<string>(storedOverride);
+  const loc: Locale = langOverride === "en" || langOverride === "pt" ? langOverride : clientLocale();
+  const t = STR[loc];
   const [status, setStatus] = useState<Status | null>(null);
   const [ttlLocal, setTtlLocal] = useState<number | null>(null);
   const ttlTimer = useRef<number | null>(null);
@@ -172,14 +190,32 @@ function Content() {
     } catch {}
   };
 
-  const applySettings = async (layout: string, ttl: number, gesture: string, zone: number, menus: boolean, footer: boolean, theme: string, themeOverride: boolean) => {
+  const applySettings = async (layout: string, ttl: number, gesture: string, zone: number, menus: boolean, footer: boolean, theme: string, themeOverride: boolean, lang: Locale = loc) => {
     try {
-      const s = await setSettings(layout, ttl, gesture, zone, menus, loc, footer, theme, themeOverride);
+      const s = await setSettings(layout, ttl, gesture, zone, menus, lang, footer, theme, themeOverride);
       setStatus(s);
       return s;
     } catch {
       return undefined;
     }
+  };
+
+  const onLangChange = (v: string) => {
+    try { localStorage.setItem(LANG_KEY, v); } catch {}
+    langSynced.current = true; // explicit choice wins over the client-locale sync
+    setLangOverride(v);
+    const newLoc: Locale = v === "en" || v === "pt" ? v : clientLocale();
+    void applySettings(
+      status?.layout ?? "thumbs",
+      status?.thumb_ttl ?? 300,
+      status?.gesture ?? "bottom",
+      status?.zone_px ?? 50,
+      status?.menu_gestures ?? true,
+      status?.footer ?? true,
+      status?.theme ?? "steam",
+      status?.theme_override ?? true,
+      newLoc,
+    );
   };
 
   // Keep the local shadow value until the backend responds: clearing
@@ -237,6 +273,19 @@ function Content() {
   return (
     <>
       <PanelSection title="Alt+Tab Switcher">
+        <PanelSectionRow>
+          <DropdownItem
+            layout="below"
+            label={t.langLabel}
+            rgOptions={[
+              { data: "auto", label: t.optAuto },
+              { data: "en", label: t.optEn },
+              { data: "pt", label: t.optPt },
+            ]}
+            selectedOption={langOverride}
+            onChange={(o) => onLangChange(o.data as string)}
+          />
+        </PanelSectionRow>
         <PanelSectionRow>
           <ToggleField label={t.enableLabel} description={t.enableDesc} checked={!!status?.enabled} onChange={onToggle} />
         </PanelSectionRow>
