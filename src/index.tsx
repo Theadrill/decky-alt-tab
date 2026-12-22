@@ -5,6 +5,7 @@ import { FaExchangeAlt } from "react-icons/fa";
 
 interface Status {
   enabled: boolean;
+  version: string;
   running: boolean;
   pid: number;
   layout: string;
@@ -86,6 +87,7 @@ const STR = {
     touchModalOK: "Create installer",
     touchModalCancel: "Cancel",
     notRunning: "Enabled but daemon not running",
+    version: "Version",
     lastError: (e: string) => ` (last error: ${e})`,
     dashError: (e: string) => ` — ${e}`,
     switcherGesture: "Switcher gesture",
@@ -142,6 +144,7 @@ const STR = {
     touchModalOK: "Criar instalador",
     touchModalCancel: "Cancelar",
     notRunning: "Ativado, mas o daemon não está rodando",
+    version: "Versão",
     lastError: (e: string) => ` (último erro: ${e})`,
     dashError: (e: string) => ` — ${e}`,
     switcherGesture: "Gesto do switcher",
@@ -495,6 +498,11 @@ function Content() {
         </PanelSectionRow>
       </PanelSection>
       ) : null}
+      <PanelSectionRow>
+        <div style={{ opacity: 0.55, fontSize: "0.8em", textAlign: "center" }}>
+          Alt+Tab Switcher {t.version} {status?.version ?? "…"}
+        </div>
+      </PanelSectionRow>
     </>
   );
 }

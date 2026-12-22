@@ -74,6 +74,11 @@ class _DaemonManager:
         self.last_error = ""
         self._last_start = 0.0
         self._watchdog_started = False
+        try:
+            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "package.json")) as f:
+                self.version = str(json.load(f).get("version") or "dev")
+        except Exception:
+            self.version = "dev"
 
     # -- settings persistence (plugin settings dir, per Decky conventions) --
     def _settings_dir(self):
@@ -356,6 +361,7 @@ class _DaemonManager:
             self.start()
         running = self._running()
         return {
+            "version": self.version,
             "enabled": self.enabled,
             "running": running,
             "pid": self.proc.pid if running else 0,
