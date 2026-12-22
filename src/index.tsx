@@ -401,17 +401,6 @@ function Content() {
             onChange={(v) => void applySettings(layout, ttlValue, gesture, zoneValue, menuGestures, footerOn, themeValue, v)}
           />
         </PanelSectionRow>
-        <PanelSectionRow>
-          <div style={{ opacity: 0.7, fontSize: "0.85em" }}>
-            {!status
-              ? t.loading
-              : !status.enabled
-                ? t.disabled + (status.error ? t.lastError(status.error) : "")
-                : status.running
-                  ? t.running(status.pid)
-                  : t.notRunning + (status.error ? t.dashError(status.error) : "")}
-          </div>
-        </PanelSectionRow>
         {status?.enabled && (status.gesture !== "off" || status.menu_gestures) && !status.touch_ok ? (
           <>
             <PanelSectionRow>
@@ -500,7 +489,7 @@ function Content() {
       ) : null}
       <PanelSectionRow>
         <div style={{ opacity: 0.55, fontSize: "0.8em", textAlign: "center" }}>
-          Alt+Tab Switcher {t.version} {status?.version ?? "…"} · {!status ? t.loading : !status.enabled ? t.disabled : status.running ? t.running(status.pid) : t.notRunning}
+          Alt+Tab Switcher {t.version} {status?.version ?? "…"} · {!status ? t.loading : !status.enabled ? t.disabled : status.running ? t.running(status.pid) : t.notRunning}{status?.error ? t.dashError(status.error) : ""}
         </div>
       </PanelSectionRow>
     </>
