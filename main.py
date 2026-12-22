@@ -329,7 +329,10 @@ class _DaemonManager:
         if self._running():
             try:
                 self.proc.terminate()
-                self.proc.wait(timeout=6)
+                # Stay well under the loader's 5s stop budget: if it
+                # SIGKILLs this backend first, the daemon is orphaned
+                # (its Tk main loop may not process SIGTERM promptly).
+                self.proc.wait(timeout=3)
             except Exception:
                 try:
                     self.proc.kill()
