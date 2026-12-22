@@ -500,7 +500,7 @@ function Content() {
       ) : null}
       <PanelSectionRow>
         <div style={{ opacity: 0.55, fontSize: "0.8em", textAlign: "center" }}>
-          Alt+Tab Switcher {t.version} {status?.version ?? "…"}
+          Alt+Tab Switcher {t.version} {status?.version ?? "…"} · {!status ? t.loading : !status.enabled ? t.disabled : status.running ? t.running(status.pid) : t.notRunning}
         </div>
       </PanelSectionRow>
     </>
