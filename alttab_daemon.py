@@ -1688,6 +1688,13 @@ meta_other = False
 MIDDLE_HOLD_S = 0.45
 middle_down_at = None
 middle_fired = False
+# SIGTERM/SIGINT only set this flag (see _on_term_signal at the
+# bottom); cleanup() then runs from poll_events in Tk main-loop
+# context instead of doing Tk work inside the signal handler,
+# which could deadlock against the Tk lock (observed wedged
+# orphan daemons). The signum is kept for the exit log line.
+_exit_requested = False
+_exit_signal = 0
 _footer_stamp = None
 _footer_refresh_pending = False  # post-flip footer state refresh (see poll_events)
 volume_open = False
@@ -4724,6 +4731,11 @@ cv.bind('<Button-5>', on_canvas_wheel)
 
 def poll_events():
     global session, alt_down, shift_down, meta_down_at, meta_other, _footer_stamp, volume_open, _focus_stolen, bt_open, _vol_popup_group, _vol_scroll, wifi_open, cal_open, _steal_giveup, _pending_tap_at, _footer_refresh_pending, SCREEN_W, SCREEN_H, middle_down_at, middle_fired
+    if _exit_requested:
+        # From a Tk callback sys.exit() can be swallowed by the
+        # mainloop; os._exit after the cleanup work cannot.
+        _do_cleanup()
+        os._exit(0)
     # Hotplug/resize: follow the real output size (dock/undock)
     # so the canvas and the footer track the visible screen.
     try:
@@ -4982,7 +4994,7 @@ def poll_events():
         draw(session)
     root.after(25, poll_events)
 
-def cleanup(*_):
+def _do_cleanup():
     try:
         if session is not None:
             session.cancel()
@@ -4998,14 +5010,41 @@ def cleanup(*_):
         root.destroy()
     except Exception:
         pass
-    log('exit')
+    log('exit (signal %s)' % _exit_signal)
+
+def cleanup(*_):
+    _do_cleanup()
     sys.exit(0)
 
-signal.signal(signal.SIGTERM, cleanup)
-signal.signal(signal.SIGINT, cleanup)
+def _on_term_signal(signum, _frame):
+    global _exit_requested, _exit_signal
+    _exit_signal = signum
+    _exit_requested = True
+
+signal.signal(signal.SIGTERM, _on_term_signal)
+signal.signal(signal.SIGINT, _on_term_signal)
+
+def _parent_watch():
+    """Exit cleanly if the backend dies without stopping us (loader
+    kill, backend crash): an orphaned daemon keeps holding the
+    single-instance lock and its Tk window, which wedges the next
+    plugin install. The exit itself runs via _exit_requested in
+    the Tk main loop."""
+    global _exit_requested
+    parent = os.getppid()
+    while True:
+        time.sleep(2)
+        try:
+            if os.getppid() != parent:
+                log('parent gone (ppid %s -> %s), exiting' % (parent, os.getppid()))
+                _exit_requested = True
+                return
+        except Exception:
+            return
 
 threading.Thread(target=evdev_supervisor, daemon=True).start()
 threading.Thread(target=touch_supervisor, daemon=True).start()
+threading.Thread(target=_parent_watch, daemon=True).start()
 threading.Thread(target=mru_thread, daemon=True).start()
 # Capture the SteamUI audio store in the background (module-scope
 # read over CDP, Vite client) so the first switcher session does not
