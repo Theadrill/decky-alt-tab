@@ -50,7 +50,7 @@ function storedOverride(): string {
 }
 const STR = {
   en: {
-    sectionGestures: "Touch gestures",
+    sectionGestures: "Gestures",
     langLabel: "Language",
     optAuto: "Auto (Steam client)",
     optEn: "English",
@@ -78,10 +78,10 @@ const STR = {
     loading: "Loading backend status…",
     disabled: "Disabled",
     running: (pid: number) => `Running (PID ${pid})`,
-    touchSetupDesc: "Tap the button below to generate the touch-gestures installer, run GestureMode.desktop in Desktop Mode, and follow the instructions. Keep that file — run it again if an update breaks touch gestures.",
+    touchSetupDesc: "To enable edge gestures on your Deck, we need to install permissions to read the touchscreen and the mouse (so holding the wheel button can open the switcher).\n\nTap the button below to generate the gestures installer, run GestureMode.desktop in Desktop Mode, and follow the instructions. Keep that file — run it again if an update breaks gestures.",
     touchSetupButton: "Create installer",
     touchSetupButtonAgain: "Create installer again",
-    touchSetupCreated: "Installer created on the Desktop. Switch to Desktop Mode and run GestureMode.desktop.",
+    touchSetupCreated: "To enable edge gestures on your Deck, we need to install permissions to read the touchscreen and the mouse (so holding the wheel button can open the switcher).\n\nInstaller created on the Desktop. Switch to Desktop Mode and run GestureMode.desktop.",
     touchModalTitle: "Create touch-gestures installer?",
     touchModalBody: "Touch gestures need a one-time permission to read the touchscreen. Because this plugin runs without administrator access, it cannot install that permission itself in Game Mode.\n\nContinuing only creates GestureMode.desktop on your Desktop — nothing is installed yet.\n\nThen, in Desktop Mode, run that file, follow the instructions in the terminal, and enter your password when asked. When you return to Game Mode, the gestures should work and this notice will disappear.\n\nCancel changes nothing.",
     touchModalOK: "Create installer",
@@ -107,7 +107,7 @@ const STR = {
       "Swipe from the left, top-center or right edge to open the Steam menu, Home or Quick Access.",
   },
   pt: {
-    sectionGestures: "Gestos de toque",
+    sectionGestures: "Gestos",
     langLabel: "Idioma",
     optAuto: "Automático (cliente Steam)",
     optEn: "English",
@@ -135,10 +135,10 @@ const STR = {
     loading: "Carregando status do backend…",
     disabled: "Desativado",
     running: (pid: number) => `Rodando (PID ${pid})`,
-    touchSetupDesc: "Toque no botão abaixo para gerar o instalador dos gestos de toque, execute o arquivo GestureMode.desktop no modo Desktop e siga as instruções. Mantenha esse arquivo — execute de novo se uma atualização quebrar os gestos de toque.",
+    touchSetupDesc: "Para ativar os gestos das bordas do seu Deck, precisamos instalar permissões de acesso à tela do Deck e ao mouse (para abrir o switcher segurando o botão da roda do mouse).\n\nToque no botão abaixo para gerar o instalador dos gestos, execute o arquivo GestureMode.desktop no Modo Desktop e siga as instruções. Mantenha esse arquivo — execute de novo se uma atualização quebrar os gestos.",
     touchSetupButton: "Gerar instalador",
     touchSetupButtonAgain: "Gerar instalador novamente",
-    touchSetupCreated: "Instalador criado na Área de Trabalho. Mude para o Modo Desktop e execute o GestureMode.desktop.",
+    touchSetupCreated: "Para ativar os gestos das bordas do seu Deck, precisamos instalar permissões de acesso à tela do Deck e ao mouse (para abrir o switcher segurando o botão da roda do mouse).\n\nInstalador criado na Área de Trabalho. Mude para o Modo Desktop e execute o GestureMode.desktop.",
     touchModalTitle: "Criar instalador dos gestos de toque?",
     touchModalBody: "Os gestos de toque precisam de uma permissão única para ler a tela sensível ao toque. Como o plugin roda sem acesso de administrador, ele não pode instalar essa permissão sozinho no Game Mode.\n\nSe você continuar, vamos apenas criar o arquivo GestureMode.desktop na sua Área de Trabalho. Nada será instalado agora.\n\nDepois, no Modo Desktop, abra esse arquivo, siga as instruções no terminal e digite sua senha quando for pedida. Ao voltar ao Game Mode, os gestos devem funcionar e este aviso some.\n\nCancelar não altera nada.",
     touchModalOK: "Criar instalador",
@@ -401,7 +401,10 @@ function Content() {
             onChange={(v) => void applySettings(layout, ttlValue, gesture, zoneValue, menuGestures, footerOn, themeValue, v)}
           />
         </PanelSectionRow>
-        {status?.enabled && (status.gesture !== "off" || status.menu_gestures) && !status.touch_ok ? (
+      </PanelSection>
+      {status?.enabled && (status.touch_ok || status.gesture !== "off" || status.menu_gestures) ? (
+      <PanelSection title={t.sectionGestures}>
+        {!status.touch_ok ? (
           <>
             <PanelSectionRow>
               <div style={{ opacity: 0.85, fontSize: "0.85em", whiteSpace: "pre-wrap", textAlign: "justify" }}>
@@ -425,10 +428,8 @@ function Content() {
               </ButtonItem>
             </PanelSectionRow>
           </>
-        ) : null}
-      </PanelSection>
-      {status?.enabled && status.touch_ok ? (
-      <PanelSection title={t.sectionGestures}>
+        ) : (
+        <>
         <PanelSectionRow>
           <DropdownItem
             layout="below"
@@ -485,6 +486,8 @@ function Content() {
             onChange={(v) => void applySettings(layout, ttlValue, gesture, zoneValue, v, footerOn, themeValue, overrideOn)}
           />
         </PanelSectionRow>
+        </>
+        )}
       </PanelSection>
       ) : null}
       <PanelSectionRow>
