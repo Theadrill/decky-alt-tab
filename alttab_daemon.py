@@ -4148,7 +4148,8 @@ def end_session(commit):
 
 def _close_app(idx):
     """Confirmed close-X: terminate the app exactly like Steam's
-    Exit Game and drop its entry from the open session."""
+    Exit Game and drop its entry from the open session, keeping
+    the switcher open with the updated thumbs/list."""
     global session, _sw_x_pending
     if session is None or not (0 <= idx < len(session.apps)):
         return
@@ -4161,8 +4162,9 @@ def _close_app(idx):
         session.saved.remove(appid)  # never re-front a dead app on commit/cancel
     for attr in ('names', 'thumbs', 'images', 'small_images'):
         getattr(session, attr, {}).pop(appid, None)
-    if len(session.apps) < 2:
-        end_session(commit=False)
+    if not session.apps:
+        session.sel = 0
+        draw(session)
         return
     if session.sel >= len(session.apps):
         session.sel = len(session.apps) - 1
@@ -4897,18 +4899,21 @@ def poll_events():
                     draw(session)
                     continue
                 if name == 'TAB':
-                    step = -1 if shift_down else 1
-                    session.sel = (session.sel + step) % len(session.apps)
-                    _ensure_sel_visible(session)
-                    draw(session)
+                    if session.apps:
+                        step = -1 if shift_down else 1
+                        session.sel = (session.sel + step) % len(session.apps)
+                        _ensure_sel_visible(session)
+                        draw(session)
                 elif session.sticky and name in ('DOWN', 'RIGHT'):
-                    session.sel = (session.sel + 1) % len(session.apps)
-                    _ensure_sel_visible(session)
-                    draw(session)
+                    if session.apps:
+                        session.sel = (session.sel + 1) % len(session.apps)
+                        _ensure_sel_visible(session)
+                        draw(session)
                 elif session.sticky and name in ('UP', 'LEFT'):
-                    session.sel = (session.sel - 1) % len(session.apps)
-                    _ensure_sel_visible(session)
-                    draw(session)
+                    if session.apps:
+                        session.sel = (session.sel - 1) % len(session.apps)
+                        _ensure_sel_visible(session)
+                        draw(session)
                 elif name == 'ESC':
                     end_session(commit=False)
                 elif session.sticky and name == 'ENTER':
