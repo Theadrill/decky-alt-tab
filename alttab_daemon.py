@@ -4513,11 +4513,37 @@ def draw_menu_buttons(P):
         cv.create_text((x0 + x1) // 2, cy, text=label, fill=P['text_name'],
                        font=('Sans', 16, 'bold'), anchor='center')
 
+_sw_card_items = {}  # idx -> (rect_id, label_id, placeholder_id_or_None)
+
+def _apply_sel_change(sess, old_sel):
+    """Fast selector update for thumb cards (itemconfigure instead of
+    rebuilding the whole canvas); falls back to cache-only full draw
+    when scrolling, in list layout, or when an overlay panel is open."""
+    new_sel = sess.sel
+    old_scroll = getattr(sess, 'scroll', 0)
+    _ensure_sel_visible(sess)
+    if (LAYOUT == 'thumbs' and getattr(sess, 'scroll', 0) == old_scroll
+            and not (volume_open or bt_open or wifi_open or cal_open)
+            and old_sel in _sw_card_items and new_sel in _sw_card_items):
+        P = sess.palette
+        for idx, is_sel in ((old_sel, False), (new_sel, True)):
+            rect_id, label_id, ph_id = _sw_card_items[idx]
+            cv.itemconfigure(rect_id, fill=P['card_sel'] if is_sel else P['card'],
+                             outline=P['accent'] if is_sel else P['card_edge'],
+                             width=3 if is_sel else 1)
+            cv.itemconfigure(label_id, fill=P['text_sel'] if is_sel else P['text_name'])
+            if ph_id is not None:
+                cv.itemconfigure(ph_id, text=('▸' if is_sel else '▫'))
+        root.update_idletasks()
+        return
+    draw(sess, footer_cache_only=True)
+
 def draw(sess, footer_cache_only=False):
     global _sw_panel, _sw_thumb, _sw_view, _sw_vis
     P = sess.palette
     ROW_RECTS.clear()
     SW_X_RECTS.clear()
+    _sw_card_items.clear()
     cv.delete('all')
     cv.create_rectangle(0, 0, SCREEN_W, SCREEN_H, fill=P['bg'])
     if not sess.apps:
@@ -4623,23 +4649,24 @@ def draw(sess, footer_cache_only=False):
         sel = (i == sess.sel)
         rtag = ('swcontent', 'swrow%d' % i)
         visible = cy >= content_top and cy + CARD_H <= content_bottom
-        cv.create_rectangle(cx, cy, cx + CARD_W, cy + CARD_H,
-                            fill=P['card_sel'] if sel else P['card'],
-                            outline=P['accent'] if sel else P['card_edge'], width=3 if sel else 1,
-                            tag=rtag)
+        rect_id = cv.create_rectangle(cx, cy, cx + CARD_W, cy + CARD_H,
+                                      fill=P['card_sel'] if sel else P['card'],
+                                      outline=P['accent'] if sel else P['card_edge'], width=3 if sel else 1,
+                                      tag=rtag)
         if visible:
             ROW_RECTS.append((cx, cy, cx + CARD_W, cy + CARD_H, i))
         name = sess.names.get(appid, 'App ' + appid)
         thumb = sess.thumbs.get(appid)
         icon = sess.images.get(appid)
         cy_img = cy + 10 + THUMB_H // 2
+        ph_id = None
         if thumb is not None:
             cv.create_image(cx + CARD_W // 2, cy_img, image=thumb, anchor='center', tag=rtag)
         elif icon is not None:
             cv.create_image(cx + CARD_W // 2, cy_img, image=icon, anchor='center', tag=rtag)
         else:
-            cv.create_text(cx + CARD_W // 2, cy_img, text=('▸' if sel else '▫'),
-                           fill=P['text_muted'], font=('Sans', 30), anchor='center', tag=rtag)
+            ph_id = cv.create_text(cx + CARD_W // 2, cy_img, text=('▸' if sel else '▫'),
+                                   fill=P['text_muted'], font=('Sans', 30), anchor='center', tag=rtag)
         fg = P['text_sel'] if sel else P['text_name']
         label_y = cy + 10 + THUMB_H + 26
         simg = sess.small_images.get(appid)
@@ -4649,12 +4676,13 @@ def draw(sess, footer_cache_only=False):
             total = simg.width() + 8 + tw
             ix = cx + CARD_W // 2 - total // 2
             cv.create_image(ix + simg.width() // 2, label_y, image=simg, anchor='center', tag=rtag)
-            cv.create_text(ix + simg.width() + 8, label_y, text=label,
-                           fill=fg, font=('Sans', 16), anchor='w', tag=rtag)
+            label_id = cv.create_text(ix + simg.width() + 8, label_y, text=label,
+                                      fill=fg, font=('Sans', 16), anchor='w', tag=rtag)
         else:
             label = fit_text(name, CARD_W - 20, NAME_FONT16)
-            cv.create_text(cx + CARD_W // 2, label_y, text=label,
-                           fill=fg, font=('Sans', 16), anchor='center', tag=rtag)
+            label_id = cv.create_text(cx + CARD_W // 2, label_y, text=label,
+                                      fill=fg, font=('Sans', 16), anchor='center', tag=rtag)
+        _sw_card_items[i] = (rect_id, label_id, ph_id)
         if _app_closable(appid):
             draw_close_x(*_close_x_center(g, i, cy), i, rtag, hit=visible)
     _sw_view = (content_top, content_bottom)
@@ -5344,6 +5372,8 @@ def poll_events():
             session = Session(sticky=True)
         elif session is not None:
             middle_fired = True  # this press started with a session open: consume it
+    nav_sess = None
+    nav_old_sel = None
     try:
         while True:
             devname, name, val, ts = ev_queue.get_nowait()
@@ -5496,23 +5526,25 @@ def poll_events():
                     continue
                 if name == 'TAB':
                     if session.apps:
+                        if nav_sess is not session:
+                            nav_sess, nav_old_sel = session, session.sel
                         step = -1 if shift_down else 1
                         session.sel = (session.sel + step) % len(session.apps)
-                        _ensure_sel_visible(session)
-                        draw(session)
                 elif session.sticky and name in ('DOWN', 'RIGHT'):
                     if session.apps:
+                        if nav_sess is not session:
+                            nav_sess, nav_old_sel = session, session.sel
                         session.sel = (session.sel + 1) % len(session.apps)
-                        _ensure_sel_visible(session)
-                        draw(session)
                 elif session.sticky and name in ('UP', 'LEFT'):
                     if session.apps:
+                        if nav_sess is not session:
+                            nav_sess, nav_old_sel = session, session.sel
                         session.sel = (session.sel - 1) % len(session.apps)
-                        _ensure_sel_visible(session)
-                        draw(session)
                 elif name == 'ESC':
+                    nav_sess = nav_old_sel = None
                     end_session(commit=False)
                 elif session.sticky and name == 'ENTER':
+                    nav_sess = nav_old_sel = None
                     end_session(commit=True)
                 continue
             # --- start Alt+Tab session on first Tab while Alt held ---
@@ -5546,6 +5578,8 @@ def poll_events():
                     _pending_tap_at = ts
     except queue.Empty:
         pass
+    if nav_sess is session and session is not None and nav_old_sel is not None and session.sel != nav_old_sel:
+        _apply_sel_change(session, nav_old_sel)
     # Silent give-up after a persistent focus steal (see
     # mru_thread): close on this (Tk) thread without touching
     # the baselayer -- whoever took the front stays front.
@@ -5621,7 +5655,7 @@ def poll_events():
     if _drain_thumbs() and session is not None and not (_vol_drag or _vol_drag_app or _press_info):
         _thumbs_dirty = False
         draw(session)
-    root.after(25, poll_events)
+    root.after(16 if session is not None else 25, poll_events)
 
 _footer_refresh_running = False
 _footer_redraw_needed = False
