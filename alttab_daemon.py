@@ -14,6 +14,7 @@ Mechanism (proven on-device):
   opened while the button is still down (listen-only, like touch).
 """
 import base64
+import ctypes
 import fcntl
 import glob
 import http.client
@@ -22,6 +23,7 @@ import math
 import os
 import queue
 import re
+import select
 import signal
 import socket
 import struct
@@ -190,6 +192,199 @@ def _acquire_single_instance():
 
 _acquire_single_instance()
 
+# ---------------- X11 direct (libX11) with xprop fallback ----------------
+_XLIB_LOCK = threading.Lock()
+_XLIB = None
+_X11_ERR_HANDLER = None
+_DPY = {':0': None, ':1': None}
+_DPY_LOCK = {':0': threading.Lock(), ':1': threading.Lock()}
+_ATOM_CACHE = {}  # (disp, name) -> Atom
+_XA_CARDINAL = 6
+_PROP_MODE_REPLACE = 0
+_PROPERTY_CHANGE_MASK = 0x400000
+
+def _xlib():
+    global _XLIB, _X11_ERR_HANDLER
+    if _XLIB is not None:
+        return _XLIB
+    with _XLIB_LOCK:
+        if _XLIB is not None:
+            return _XLIB
+        lib = ctypes.CDLL('libX11.so.6')
+        lib.XInitThreads.restype = ctypes.c_int
+        lib.XInitThreads.argtypes = []
+        lib.XInitThreads()
+        lib.XOpenDisplay.restype = ctypes.c_void_p
+        lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        lib.XCloseDisplay.restype = ctypes.c_int
+        lib.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        lib.XDefaultRootWindow.restype = ctypes.c_ulong
+        lib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        lib.XInternAtom.restype = ctypes.c_ulong
+        lib.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        lib.XGetWindowProperty.restype = ctypes.c_int
+        lib.XGetWindowProperty.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong,
+            ctypes.c_long, ctypes.c_long, ctypes.c_int, ctypes.c_ulong,
+            ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        lib.XChangeProperty.restype = ctypes.c_int
+        lib.XChangeProperty.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong,
+            ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
+        ]
+        lib.XFlush.restype = ctypes.c_int
+        lib.XFlush.argtypes = [ctypes.c_void_p]
+        lib.XFree.restype = ctypes.c_int
+        lib.XFree.argtypes = [ctypes.c_void_p]
+        lib.XSelectInput.restype = ctypes.c_int
+        lib.XSelectInput.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_long]
+        lib.XConnectionNumber.restype = ctypes.c_int
+        lib.XConnectionNumber.argtypes = [ctypes.c_void_p]
+        lib.XPending.restype = ctypes.c_int
+        lib.XPending.argtypes = [ctypes.c_void_p]
+        lib.XNextEvent.restype = ctypes.c_int
+        lib.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        lib.XGetGeometry.restype = ctypes.c_int
+        lib.XGetGeometry.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint),
+            ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint),
+        ]
+        lib.XGetImage.restype = ctypes.c_void_p
+        lib.XGetImage.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
+            ctypes.c_uint, ctypes.c_uint, ctypes.c_ulong, ctypes.c_int,
+        ]
+        lib.XGetPixel.restype = ctypes.c_ulong
+        lib.XGetPixel.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        lib.XDestroyImage.argtypes = [ctypes.c_void_p]
+        lib.XSetErrorHandler.restype = ctypes.c_void_p
+        lib.XSetErrorHandler.argtypes = [ctypes.c_void_p]
+        ERRF = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+        _X11_ERR_HANDLER = ERRF(lambda d, e: 0)
+        lib.XSetErrorHandler(ctypes.cast(_X11_ERR_HANDLER, ctypes.c_void_p))
+        _XLIB = lib
+        return _XLIB
+
+def _x11_open(lib, disp):
+    dpy = lib.XOpenDisplay(disp.encode('ascii'))
+    if not dpy:
+        raise RuntimeError('XOpenDisplay %s failed' % disp)
+    return dpy
+
+def _x11_atom(lib, dpy, disp, name):
+    key = (disp, name)
+    atom = _ATOM_CACHE.get(key)
+    if not atom:
+        atom = lib.XInternAtom(dpy, name.encode('ascii'), 0)
+        if atom:
+            _ATOM_CACHE[key] = atom
+    return atom
+
+def _x11_get_cardinals_on(lib, dpy, root, atom):
+    actual_type = ctypes.c_ulong()
+    actual_format = ctypes.c_int()
+    nitems = ctypes.c_ulong()
+    bytes_after = ctypes.c_ulong()
+    prop = ctypes.c_void_p()
+    rc = lib.XGetWindowProperty(
+        dpy, root, atom, 0, 4096, 0, 0,
+        ctypes.byref(actual_type), ctypes.byref(actual_format),
+        ctypes.byref(nitems), ctypes.byref(bytes_after), ctypes.byref(prop),
+    )
+    if rc != 0:
+        return None
+    try:
+        if actual_type.value == 0 or actual_format.value != 32 or nitems.value == 0 or not prop.value:
+            return []
+        arr = (ctypes.c_ulong * nitems.value).from_address(prop.value)
+        return [str(arr[i] & 0xFFFFFFFF) for i in range(nitems.value)]
+    finally:
+        if prop.value:
+            lib.XFree(prop)
+
+def _x11_get_cardinals(prop_name, disp=':0'):
+    lib = _xlib()
+    lock = _DPY_LOCK[disp]
+    with lock:
+        for attempt in range(2):
+            dpy = _DPY[disp]
+            if not dpy:
+                dpy = _x11_open(lib, disp)
+                _DPY[disp] = dpy
+            root = lib.XDefaultRootWindow(dpy)
+            atom = _x11_atom(lib, dpy, disp, prop_name)
+            if not atom:
+                raise RuntimeError('XInternAtom %s failed' % prop_name)
+            res = _x11_get_cardinals_on(lib, dpy, root, atom)
+            if res is not None:
+                return res
+            if attempt == 0:
+                try:
+                    lib.XCloseDisplay(dpy)
+                except Exception:
+                    pass
+                _DPY[disp] = None
+                _ATOM_CACHE.pop((disp, prop_name), None)
+    raise RuntimeError('XGetWindowProperty %s failed' % prop_name)
+
+def _x11_set_cardinals(prop_name, appids, disp=':0'):
+    lib = _xlib()
+    vals = [int(a) & 0xFFFFFFFF for a in appids]
+    n = len(vals)
+    arr = (ctypes.c_ulong * max(1, n))(*vals) if n else None
+    lock = _DPY_LOCK[disp]
+    with lock:
+        dpy = _DPY[disp]
+        if not dpy:
+            dpy = _x11_open(lib, disp)
+            _DPY[disp] = dpy
+        root = lib.XDefaultRootWindow(dpy)
+        atom = _x11_atom(lib, dpy, disp, prop_name)
+        if not atom:
+            raise RuntimeError('XInternAtom %s failed' % prop_name)
+        lib.XChangeProperty(
+            dpy, root, atom, _XA_CARDINAL, 32, _PROP_MODE_REPLACE,
+            ctypes.cast(arr, ctypes.c_void_p) if arr is not None else None, n,
+        )
+        lib.XFlush(dpy)
+
+def _x11_get_text_prop(win, prop_name, disp=':1'):
+    lib = _xlib()
+    wid = int(win)
+    lock = _DPY_LOCK[disp]
+    with lock:
+        dpy = _DPY[disp]
+        if not dpy:
+            dpy = _x11_open(lib, disp)
+            _DPY[disp] = dpy
+        atom = _x11_atom(lib, dpy, disp, prop_name)
+        if not atom:
+            return None
+        actual_type = ctypes.c_ulong()
+        actual_format = ctypes.c_int()
+        nitems = ctypes.c_ulong()
+        bytes_after = ctypes.c_ulong()
+        prop = ctypes.c_void_p()
+        rc = lib.XGetWindowProperty(
+            dpy, wid, atom, 0, 4096, 0, 0,
+            ctypes.byref(actual_type), ctypes.byref(actual_format),
+            ctypes.byref(nitems), ctypes.byref(bytes_after), ctypes.byref(prop),
+        )
+        if rc != 0:
+            return None
+        try:
+            if actual_type.value == 0 or actual_format.value != 8 or nitems.value == 0 or not prop.value:
+                return b''
+            return ctypes.string_at(prop.value, nitems.value)
+        finally:
+            if prop.value:
+                lib.XFree(prop)
+
 def xprop(args, disp, timeout=8):
     try:
         r = subprocess.run(['xprop'] + args, env={**os.environ, 'DISPLAY': disp},
@@ -199,15 +394,21 @@ def xprop(args, disp, timeout=8):
         return ''
 
 def read_cardinal_root(prop, disp=':0'):
-    out = xprop(['-root', prop], disp)
-    if '=' not in out:
-        return []
-    return [x.strip() for x in out.split('=', 1)[1].split(',') if x.strip()]
+    try:
+        return _x11_get_cardinals(prop, disp)
+    except Exception:
+        out = xprop(['-root', prop], disp)
+        if '=' not in out:
+            return []
+        return [x.strip() for x in out.split('=', 1)[1].split(',') if x.strip()]
 
 def set_baselayer(appids):
-    val = ', '.join(appids)
-    xprop(['-root', '-f', 'GAMESCOPECTRL_BASELAYER_APPID', '32c',
-           '-set', 'GAMESCOPECTRL_BASELAYER_APPID', val], ':0')
+    try:
+        _x11_set_cardinals('GAMESCOPECTRL_BASELAYER_APPID', appids, ':0')
+    except Exception:
+        val = ', '.join(appids)
+        xprop(['-root', '-f', 'GAMESCOPECTRL_BASELAYER_APPID', '32c',
+               '-set', 'GAMESCOPECTRL_BASELAYER_APPID', val], ':0')
 
 def focused_app():
     v = read_cardinal_root('GAMESCOPE_FOCUSED_APP')
@@ -1008,8 +1209,45 @@ def mru_thread():
     hold_logged = False
     refight_done = False
     was_volume_active = False
+    # Dedicated :0 Display* so PropertyChangeMask + select() never
+    # contend with the Tk thread's :0 connection. Falls back to
+    # focused_app() + sleep(0.25) if direct X11 cannot open.
+    dpy_mru = None
+    root_mru = 0
+    focused_atom = 0
+    xfd = -1
+    ev_buf = ctypes.create_string_buffer(192)
+    lib = None
+    try:
+        lib = _xlib()
+        dpy_mru = _x11_open(lib, ':0')
+        root_mru = lib.XDefaultRootWindow(dpy_mru)
+        focused_atom = lib.XInternAtom(dpy_mru, b'GAMESCOPE_FOCUSED_APP', 0)
+        lib.XSelectInput(dpy_mru, root_mru, _PROPERTY_CHANGE_MASK)
+        lib.XFlush(dpy_mru)
+        xfd = lib.XConnectionNumber(dpy_mru)
+    except Exception as e:
+        log('mru_thread X11 event mode unavailable, falling back to poll:', e)
+        if dpy_mru and lib:
+            try:
+                lib.XCloseDisplay(dpy_mru)
+            except Exception:
+                pass
+        dpy_mru = None
+        xfd = -1
     while True:
-        cur = focused_app()
+        cur = None
+        if dpy_mru and focused_atom:
+            try:
+                vals = _x11_get_cardinals_on(lib, dpy_mru, root_mru, focused_atom)
+                if vals is not None:
+                    cur = vals[0] if vals else None
+                else:
+                    raise RuntimeError('XGetWindowProperty failed')
+            except Exception:
+                cur = focused_app()
+        else:
+            cur = focused_app()
         # A fresh volume-panel opening starts a new touch
         # episode: allow one re-front again (see below).
         _vol_now = _volume_panel_active()
@@ -1081,7 +1319,17 @@ def mru_thread():
             stolen_since = None
             hold_logged = False
             refight_done = False
-        time.sleep(0.25)
+        if xfd >= 0:
+            try:
+                wait_s = 0.25 if session is not None else 5.0
+                rlist, _, _ = select.select([xfd], [], [], wait_s)
+                if rlist:
+                    while lib.XPending(dpy_mru) > 0:
+                        lib.XNextEvent(dpy_mru, ev_buf)
+            except Exception:
+                time.sleep(0.25)
+        else:
+            time.sleep(0.25)
 
 # ---------------- Tk window ----------------
 import tkinter as tk
@@ -1152,11 +1400,26 @@ def app_info():
         win, appid = vals[i], vals[i + 1]
         if appid in (APPID, '769') or appid in info:
             continue
-        out = xprop(['-id', win, '_NET_WM_NAME'], ':1')
-        name = out.split('=', 1)[1].strip().strip('"') if '=' in out else ''
-        import re as _re
-        wc = xprop(['-id', win, 'WM_CLASS'], ':1')
-        classes = _re.findall(r'"([^"]*)"', wc)
+        name = None
+        try:
+            raw_name = _x11_get_text_prop(win, '_NET_WM_NAME', ':1')
+            if raw_name is not None:
+                name = raw_name.decode('utf-8', 'ignore').strip()
+        except Exception:
+            name = None
+        if name is None:
+            out = xprop(['-id', win, '_NET_WM_NAME'], ':1')
+            name = out.split('=', 1)[1].strip().strip('"') if '=' in out else ''
+        classes = None
+        try:
+            raw_wc = _x11_get_text_prop(win, 'WM_CLASS', ':1')
+            if raw_wc is not None:
+                classes = [p.decode('utf-8', 'ignore') for p in raw_wc.split(b'\x00') if p]
+        except Exception:
+            classes = None
+        if classes is None:
+            wc = xprop(['-id', win, 'WM_CLASS'], ':1')
+            classes = re.findall(r'"([^"]*)"', wc)
         pid = vals[i + 2] if i + 2 < len(vals) else None
         info[appid] = (name or ('App ' + appid), win, [c for c in classes if c], pid)
     return info
@@ -1378,36 +1641,17 @@ def fetch_icon_path(appid, win, class_candidates=(), pid=None):
     return path
 
 _X11 = None
-_X11_ERR_HANDLER = None
 
 def _x11():
-    global _X11, _X11_ERR_HANDLER
+    global _X11
     if _X11 is not None:
         return _X11
-    import ctypes
-    lib = ctypes.CDLL('libX11.so.6')
-    lib.XOpenDisplay.restype = ctypes.c_void_p
-    lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
-    lib.XGetGeometry.restype = ctypes.c_int
-    lib.XGetGeometry.argtypes = [ctypes.c_void_p, ctypes.c_ulong,
-        ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
-        ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint),
-        ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint)]
-    lib.XGetImage.restype = ctypes.c_void_p
-    lib.XGetImage.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
-                              ctypes.c_uint, ctypes.c_uint, ctypes.c_ulong, ctypes.c_int]
-    lib.XGetPixel.restype = ctypes.c_ulong
-    lib.XGetPixel.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
-    lib.XDestroyImage.argtypes = [ctypes.c_void_p]
-    lib.XSetErrorHandler.restype = ctypes.c_void_p
-    lib.XSetErrorHandler.argtypes = [ctypes.c_void_p]
-    ERRF = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)
-    _X11_ERR_HANDLER = ERRF(lambda d: 0)
-    lib.XSetErrorHandler(ctypes.cast(_X11_ERR_HANDLER, ctypes.c_void_p))
-    dpy = lib.XOpenDisplay(b':1')
-    if not dpy:
-        raise RuntimeError('XOpenDisplay :1 failed')
-    lib.XSynchronize(ctypes.c_void_p(dpy), 1) if hasattr(lib, 'XSynchronize') else None
+    lib = _xlib()
+    with _DPY_LOCK[':1']:
+        dpy = _DPY[':1']
+        if not dpy:
+            dpy = _x11_open(lib, ':1')
+            _DPY[':1'] = dpy
     _X11 = (lib, dpy)
     return _X11
 
@@ -1455,35 +1699,36 @@ def capture_thumb(appid, win):
         pass
     try:
         lib, dpy = _x11()
-        root_id = ctypes.c_int(); gx = ctypes.c_int(); gy = ctypes.c_int()
-        gw = ctypes.c_uint(); gh = ctypes.c_uint(); gb = ctypes.c_uint(); gd = ctypes.c_uint()
-        if lib.XGetGeometry(dpy, int(win), ctypes.byref(root_id), ctypes.byref(gx),
-                            ctypes.byref(gy), ctypes.byref(gw), ctypes.byref(gh),
-                            ctypes.byref(gb), ctypes.byref(gd)) == 0:
-            return None
-        w, h = gw.value, gh.value
-        if w <= 0 or h <= 0:
-            return None
-        img = lib.XGetImage(dpy, int(win), 0, 0, w, h, 0xFFFFFFFF, 2)
-        if not img:
-            return None
-        try:
-            BOXW, BOXH = 184, 116
-            s = min(BOXW / w, BOXH / h)
-            tw = max(1, round(w * s)); th = max(1, round(h * s))
-            any_nonzero = False
-            buf = bytearray(b'P6\n%d %d\n255\n' % (tw, th))
-            for yy in range(th):
-                sy = min(h - 1, yy * h // th)
-                for xx in range(tw):
-                    sx = min(w - 1, xx * w // tw)
-                    p = lib.XGetPixel(img, sx, sy)
-                    r8, g8, b8 = (p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff
-                    if r8 | g8 | b8:
-                        any_nonzero = True
-                    buf += bytes((r8, g8, b8))
-        finally:
-            lib.XDestroyImage(img)
+        with _DPY_LOCK[':1']:
+            root_id = ctypes.c_ulong(); gx = ctypes.c_int(); gy = ctypes.c_int()
+            gw = ctypes.c_uint(); gh = ctypes.c_uint(); gb = ctypes.c_uint(); gd = ctypes.c_uint()
+            if lib.XGetGeometry(dpy, int(win), ctypes.byref(root_id), ctypes.byref(gx),
+                                ctypes.byref(gy), ctypes.byref(gw), ctypes.byref(gh),
+                                ctypes.byref(gb), ctypes.byref(gd)) == 0:
+                return None
+            w, h = gw.value, gh.value
+            if w <= 0 or h <= 0:
+                return None
+            img = lib.XGetImage(dpy, int(win), 0, 0, w, h, 0xFFFFFFFF, 2)
+            if not img:
+                return None
+            try:
+                BOXW, BOXH = 184, 116
+                s = min(BOXW / w, BOXH / h)
+                tw = max(1, round(w * s)); th = max(1, round(h * s))
+                any_nonzero = False
+                buf = bytearray(b'P6\n%d %d\n255\n' % (tw, th))
+                for yy in range(th):
+                    sy = min(h - 1, yy * h // th)
+                    for xx in range(tw):
+                        sx = min(w - 1, xx * w // tw)
+                        p = lib.XGetPixel(img, sx, sy)
+                        r8, g8, b8 = (p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff
+                        if r8 | g8 | b8:
+                            any_nonzero = True
+                        buf += bytes((r8, g8, b8))
+            finally:
+                lib.XDestroyImage(img)
         if not any_nonzero:
             # Direct-scanout window (typical Vulkan/Proton game):
             # gamescope never produces a CPU-readable copy, so

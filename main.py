@@ -281,6 +281,10 @@ class _DaemonManager:
         py = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
         daemon = self._daemon_path()
         env = dict(os.environ)
+        # Drop PyInstaller's loader paths so system /usr/bin/python3 loads
+        # shared OS libraries from /usr/lib instead of private copies in /tmp/_MEI*.
+        env.pop("LD_LIBRARY_PATH", None)
+        env.pop("LD_PRELOAD", None)
         env["ALTTAB_LOG"] = self._log_path()
         env["ALTTAB_LAYOUT"] = self.layout
         env["ALTTAB_THUMB_TTL"] = str(int(self.thumb_ttl))
