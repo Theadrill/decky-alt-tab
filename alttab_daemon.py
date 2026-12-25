@@ -2184,8 +2184,7 @@ class Session:
         root.update()
         set_baselayer([APPID] + self.saved)
         self._opened_at = time.time()
-        if stale_jobs:
-            _start_thumb_refresh(self, stale_jobs)
+        self._stale_jobs = stale_jobs
         if FOOTER:
             # First paint used cached footer states; refresh them for
             # real on the next poll tick, with the UI already visible.
@@ -5580,6 +5579,12 @@ def poll_events():
         _pending_tap_at = None
         session = Session(sticky=False)
         session._tab_at = _tab0
+    # One-shot thumb refresh after `session` is assigned so the worker
+    # sees `session is sess` (starting it inside __init__ raced None).
+    if session is not None and getattr(session, '_stale_jobs', None):
+        _jobs = session._stale_jobs
+        session._stale_jobs = None
+        _start_thumb_refresh(session, _jobs)
     # One-shot footer refresh right after a flip: the first paint
     # drew the widget states from memory only (draw_footer
     # cache_only), and system reads (bluetoothctl/nmcli/wpctl) run
