@@ -472,6 +472,10 @@ def evdev_worker(path, seen=None):
     # cleaned up on exit so a device that disconnects/reconnects
     # (Bluetooth sleep, battery swap) on the same node path gets a
     # fresh worker instead of being skipped forever.
+    try:
+        real = os.path.realpath(path)
+    except Exception:
+        real = path
     dev_name = None
     try:
         try:
@@ -506,10 +510,7 @@ def evdev_worker(path, seen=None):
             ev_queue.put((dev_name, 'DEV_DISCONNECT', 0, time.time()))
         if seen is not None:
             seen.discard(path)
-            try:
-                seen.discard(os.path.realpath(path))
-            except Exception:
-                pass
+            seen.discard(real)
 
 def is_mouse(path):
     try:
@@ -524,6 +525,10 @@ def is_mouse(path):
 def mouse_worker(path, seen=None):
     # Listen-only (no grab): forwards middle-button press/release
     # as 'MMID' events; everything else keeps flowing to the app.
+    try:
+        real = os.path.realpath(path)
+    except Exception:
+        real = path
     try:
         try:
             dev = InputDevice(path)
@@ -541,10 +546,7 @@ def mouse_worker(path, seen=None):
     finally:
         if seen is not None:
             seen.discard(path)
-            try:
-                seen.discard(os.path.realpath(path))
-            except Exception:
-                pass
+            seen.discard(real)
 
 def is_keyboard(path):
     try:
@@ -1767,15 +1769,6 @@ def fetch_icon_path(appid, win, class_candidates=(), pid=None):
     ICON_CACHE[key] = path
     return path
 
-def _x11():
-    lib = _xlib()
-    with _DPY_LOCK[':1']:
-        dpy = _DPY[':1']
-        if not dpy:
-            dpy = _x11_open(lib, ':1')
-            _DPY[':1'] = dpy
-        return lib, dpy
-
 THUMB_TTL = int(os.environ.get('ALTTAB_THUMB_TTL', '300'))
 LAYOUT = os.environ.get('ALTTAB_LAYOUT', 'thumbs').lower()
 
@@ -2088,7 +2081,6 @@ class Session:
         else:
             self.sel = 0
         self.palette = fetch_theme_palette()
-        self._opened_at = time.time()
         self.scroll = 0
         _ensure_sel_visible(self)
         # Paint BEFORE flipping the baselayer: gamescope may present
@@ -2097,6 +2089,7 @@ class Session:
         draw(self, footer_cache_only=True)
         root.update()
         set_baselayer([APPID] + self.saved)
+        self._opened_at = time.time()
         if FOOTER:
             # First paint used cached footer states; refresh them for
             # real on the next poll tick, with the UI already visible.
@@ -2704,9 +2697,10 @@ _overlay_want = False
 def _overlay_do_suppress():
     global _suppress_active, _overlay_ref_held
     with _overlay_op_lock:
+        if not _overlay_want:
+            return
         if _overlay_ref_held:
-            if _overlay_want:
-                _suppress_active = True
+            _suppress_active = True
             return
         if not _ensure_audio_store():
             return
@@ -5226,7 +5220,7 @@ cv.bind('<Button-4>', on_canvas_wheel)
 cv.bind('<Button-5>', on_canvas_wheel)
 
 def poll_events():
-    global session, alt_down, shift_down, meta_down_at, meta_other, _footer_stamp, volume_open, _focus_stolen, bt_open, _vol_popup_group, _vol_scroll, wifi_open, cal_open, _steal_giveup, _pending_tap_at, _footer_refresh_pending, _footer_refresh_running, _footer_redraw_needed, _theme_redraw_needed, SCREEN_W, SCREEN_H, middle_down_at, middle_fired
+    global session, alt_down, shift_down, meta_down_at, meta_other, _footer_stamp, volume_open, _vol_drag, _focus_stolen, bt_open, _vol_popup_group, _vol_scroll, wifi_open, cal_open, _steal_giveup, _pending_tap_at, _footer_refresh_pending, _footer_refresh_running, _footer_redraw_needed, _theme_redraw_needed, SCREEN_W, SCREEN_H, middle_down_at, middle_fired
     if _exit_requested:
         # From a Tk callback sys.exit() can be swallowed by the
         # mainloop; os._exit after the cleanup work cannot.
