@@ -203,6 +203,25 @@ _XA_CARDINAL = 6
 _PROP_MODE_REPLACE = 0
 _PROPERTY_CHANGE_MASK = 0x400000
 
+class _XImage(ctypes.Structure):
+    _fields_ = [
+        ('width', ctypes.c_int),
+        ('height', ctypes.c_int),
+        ('xoffset', ctypes.c_int),
+        ('format', ctypes.c_int),
+        ('data', ctypes.c_void_p),
+        ('byte_order', ctypes.c_int),
+        ('bitmap_unit', ctypes.c_int),
+        ('bitmap_bit_order', ctypes.c_int),
+        ('bitmap_pad', ctypes.c_int),
+        ('depth', ctypes.c_int),
+        ('bytes_per_line', ctypes.c_int),
+        ('bits_per_pixel', ctypes.c_int),
+        ('red_mask', ctypes.c_ulong),
+        ('green_mask', ctypes.c_ulong),
+        ('blue_mask', ctypes.c_ulong),
+    ]
+
 def _xlib():
     global _XLIB, _X11_ERR_HANDLER
     if _XLIB is not None:
@@ -1073,17 +1092,11 @@ _PALETTE_EXPR = (
     "};})())"
 )
 
-def fetch_theme_palette():
-    # Sampled fresh on every session open (the CSS Loader applies
-    # themes instantly, so the switcher picks them up on the next
-    # open). The CDP round-trip is loopback-cheap; a short timeout
-    # plus last-good fallback guards against a wedged endpoint
-    # delaying the switcher.
-    base = PRESETS.get(THEME_MODE) if THEME_MODE in PRESETS else None
-    if base is not None and THEME_OVERRIDE:
-        # Built-in theme with overwrite on: external styles are
-        # ignored entirely for this switcher.
-        return dict(base)
+_theme_refresh_running = False
+_theme_redraw_needed = False
+
+def _refresh_theme_worker(base):
+    global _theme_refresh_running, _theme_redraw_needed
     try:
         raw = _cdp_evaluate(_PALETTE_EXPR, 'Big Picture', timeout=1.5)
         vars = json.loads(raw) if isinstance(raw, str) else raw
@@ -1091,16 +1104,34 @@ def fetch_theme_palette():
             raise RuntimeError('empty palette vars')
         pal = _build_palette(vars, base=base)
         sig = tuple(sorted(pal.items()))
-        if sig != _PALETTE_CACHE['sig']:
+        changed = (sig != _PALETTE_CACHE['sig'])
+        if changed:
             log('theme palette accent=%s panel=%s bg=%s text=%s' %
                 (pal['accent'], pal['panel'], pal['bg'], pal['text_title']))
             _PALETTE_CACHE['sig'] = sig
         _PALETTE_CACHE['pal'] = pal
-        return pal
+        if changed:
+            _theme_redraw_needed = True
     except Exception as e:
         log('theme palette fetch failed, using %s:' %
             ('last good palette' if _PALETTE_CACHE['pal'] else 'defaults'), e)
-        return _PALETTE_CACHE['pal'] or (dict(base) if base else DEFAULT_PALETTE)
+    finally:
+        _theme_refresh_running = False
+
+def fetch_theme_palette():
+    # Return the cached/base palette immediately so opening never waits
+    # on a CDP round-trip; refresh asynchronously and redraw only if the
+    # active Steam/CSS-Loader theme actually changed.
+    global _theme_refresh_running
+    base = PRESETS.get(THEME_MODE) if THEME_MODE in PRESETS else None
+    if base is not None and THEME_OVERRIDE:
+        # Built-in theme with overwrite on: external styles are
+        # ignored entirely for this switcher.
+        return dict(base)
+    if not _theme_refresh_running:
+        _theme_refresh_running = True
+        threading.Thread(target=_refresh_theme_worker, args=(base,), daemon=True).start()
+    return dict(_PALETTE_CACHE['pal']) if _PALETTE_CACHE['pal'] else (dict(base) if base else dict(DEFAULT_PALETTE))
 
 def touch_worker(path, seen=None):
     try:
@@ -1721,6 +1752,46 @@ def _ppm_all_black(path):
     except Exception:
         return False
 
+# Bounded Tk-thread-only PhotoImage cache (icons and cached thumbs).
+# Never accessed from worker threads (Tk is single-threaded).
+_IMG_CACHE = {}
+_IMG_CACHE_MAX = 64
+
+def _img_cache_get(key):
+    img = _IMG_CACHE.pop(key, None)
+    if img is not None:
+        _IMG_CACHE[key] = img  # move to MRU end
+    return img
+
+def _img_cache_put(key, img):
+    _IMG_CACHE.pop(key, None)
+    _IMG_CACHE[key] = img
+    while len(_IMG_CACHE) > _IMG_CACHE_MAX:
+        _IMG_CACHE.pop(next(iter(_IMG_CACHE)))
+
+def _sample_ximage_rgb(img_ptr, w, h, tw, th):
+    """Fast direct-buffer sampler for 32-bpp little-endian RGB XImage.
+    Returns (rgb_bytes, any_nonzero) or None to fall back to XGetPixel."""
+    c = ctypes.cast(img_ptr, ctypes.POINTER(_XImage)).contents
+    if (c.byte_order != 0 or c.bits_per_pixel != 32
+            or c.red_mask != 0xff0000 or c.green_mask != 0xff00
+            or c.blue_mask != 0xff or not c.data or c.bytes_per_line < w * 4):
+        return None
+    raw = ctypes.string_at(c.data, c.bytes_per_line * h)
+    bpl = c.bytes_per_line
+    sx_offs = [min(w - 1, xx * w // tw) * 4 for xx in range(tw)]
+    pixels = bytearray(tw * th * 3)
+    di = 0
+    for yy in range(th):
+        row = min(h - 1, yy * h // th) * bpl
+        for sx in sx_offs:
+            o = row + sx
+            pixels[di] = raw[o + 2]
+            pixels[di + 1] = raw[o + 1]
+            pixels[di + 2] = raw[o]
+            di += 3
+    return pixels, any(pixels)
+
 def capture_thumb(appid, win):
     """Snapshot a window via XGetImage -> scaled PPM -> Tk PhotoImage (or None).
 
@@ -1729,22 +1800,30 @@ def capture_thumb(appid, win):
     stays instant and only expired apps are re-captured. Filenames are
     fixed per (appid, window), so nothing accumulates on disk.
     """
-    import ctypes
     cache_path = os.path.join(ICON_DIR, 'thumb_%s_%s.ppm' % (appid, win))
     try:
-        if os.path.exists(cache_path) and time.time() - os.path.getmtime(cache_path) < THUMB_TTL:
-            if _ppm_all_black(cache_path):
-                # A previously cached all-black frame (direct-scanout
-                # game whose X window buffer reads back empty):
-                # drop it and recapture instead of serving black.
-                log('thumb cache black, recapturing', appid)
-                try:
-                    os.remove(cache_path)
-                except Exception:
-                    pass
-            else:
-                log('thumb cache hit', appid)
-                return tk.PhotoImage(file=cache_path)
+        if os.path.exists(cache_path):
+            mt = os.path.getmtime(cache_path)
+            if time.time() - mt < THUMB_TTL:
+                ck = (cache_path, mt)
+                cached_img = _img_cache_get(ck)
+                if cached_img is not None:
+                    log('thumb cache hit', appid)
+                    return cached_img
+                if _ppm_all_black(cache_path):
+                    # A previously cached all-black frame (direct-scanout
+                    # game whose X window buffer reads back empty):
+                    # drop it and recapture instead of serving black.
+                    log('thumb cache black, recapturing', appid)
+                    try:
+                        os.remove(cache_path)
+                    except Exception:
+                        pass
+                else:
+                    log('thumb cache hit', appid)
+                    pimg = tk.PhotoImage(file=cache_path)
+                    _img_cache_put(ck, pimg)
+                    return pimg
     except Exception:
         pass
     try:
@@ -1766,17 +1845,23 @@ def capture_thumb(appid, win):
                 BOXW, BOXH = 184, 116
                 s = min(BOXW / w, BOXH / h)
                 tw = max(1, round(w * s)); th = max(1, round(h * s))
-                any_nonzero = False
-                buf = bytearray(b'P6\n%d %d\n255\n' % (tw, th))
-                for yy in range(th):
-                    sy = min(h - 1, yy * h // th)
-                    for xx in range(tw):
-                        sx = min(w - 1, xx * w // tw)
-                        p = lib.XGetPixel(img, sx, sy)
-                        r8, g8, b8 = (p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff
-                        if r8 | g8 | b8:
-                            any_nonzero = True
-                        buf += bytes((r8, g8, b8))
+                sampled = _sample_ximage_rgb(img, w, h, tw, th)
+                if sampled is not None:
+                    pixels, any_nonzero = sampled
+                    buf = b'P6\n%d %d\n255\n' % (tw, th) + bytes(pixels)
+                else:
+                    any_nonzero = False
+                    buf = bytearray(b'P6\n%d %d\n255\n' % (tw, th))
+                    for yy in range(th):
+                        sy = min(h - 1, yy * h // th)
+                        for xx in range(tw):
+                            sx = min(w - 1, xx * w // tw)
+                            p = lib.XGetPixel(img, sx, sy)
+                            r8, g8, b8 = (p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff
+                            if r8 | g8 | b8:
+                                any_nonzero = True
+                            buf += bytes((r8, g8, b8))
+                    buf = bytes(buf)
             finally:
                 lib.XDestroyImage(img)
         if not any_nonzero:
@@ -1788,8 +1873,13 @@ def capture_thumb(appid, win):
             return None
         path = os.path.join(ICON_DIR, 'thumb_%s_%s.ppm' % (appid, win))
         with open(path, 'wb') as f:
-            f.write(bytes(buf))
-        return tk.PhotoImage(file=path)
+            f.write(buf)
+        pimg = tk.PhotoImage(file=path)
+        try:
+            _img_cache_put((path, os.path.getmtime(path)), pimg)
+        except Exception:
+            pass
+        return pimg
     except Exception as e:
         log('capture_thumb fail', appid, win, e)
         return None
@@ -1859,11 +1949,16 @@ def capture_thumb_focused(appid, win):
 
 def load_icon_image(path, target=44):
     try:
+        ck = (path, os.path.getmtime(path), target)
+        cached = _img_cache_get(ck)
+        if cached is not None:
+            return cached
         img = tk.PhotoImage(file=path)
         m = max(img.width(), img.height())
         if m > target:
             f = (m + target - 1) // target
             img = img.subsample(f, f)
+        _img_cache_put(ck, img)
         return img
     except Exception:
         return None
@@ -2546,12 +2641,14 @@ def _audio_store_boot():
     finally:
         _audio_capture_running = False
 
-def suppress_volume_overlay():
-    """Increment Steam's volume-overlay suppression refcount for
-    the duration of a switcher session, so Steam does not front
-    its native volume OSD over our slider on volume changes."""
-    global _suppress_active
-    if _suppress_active:
+_overlay_q = queue.Queue()
+_overlay_worker_started = False
+_overlay_worker_lock = threading.Lock()
+_overlay_ref_held = False
+
+def _overlay_do_suppress():
+    global _suppress_active, _overlay_ref_held
+    if _overlay_ref_held:
         return
     if not _ensure_audio_store():
         return
@@ -2561,16 +2658,18 @@ def suppress_volume_overlay():
             "s.SuppressVolumeOverlay(); return 'rc='+s.m_nSuppressVolumeOverlayRefCount;})()",
             'SharedJSContext', timeout=3)
         if str(r).startswith('rc='):
+            _overlay_ref_held = True
             _suppress_active = True
             log('volume overlay suppressed:', r)
     except Exception as e:
         log('suppress volume overlay failed:', e)
 
-def unsuppress_volume_overlay():
-    global _suppress_active
-    if not _suppress_active:
-        return
+def _overlay_do_unsuppress():
+    global _suppress_active, _overlay_ref_held
     _suppress_active = False
+    if not _overlay_ref_held:
+        return
+    _overlay_ref_held = False
     try:
         r = _cdp_evaluate(
             "(()=>{const s=window.__alttabAudioStore; if(!s||typeof s.UnSuppressVolumeOverlay!=='function')return 'no';"
@@ -2579,6 +2678,38 @@ def unsuppress_volume_overlay():
         log('volume overlay unsuppressed:', r)
     except Exception as e:
         log('unsuppress volume overlay failed:', e)
+
+def _overlay_worker():
+    while True:
+        cmd = _overlay_q.get()
+        if cmd == 'suppress':
+            _overlay_do_suppress()
+        elif cmd == 'unsuppress':
+            _overlay_do_unsuppress()
+
+def _ensure_overlay_worker():
+    global _overlay_worker_started
+    if _overlay_worker_started:
+        return
+    with _overlay_worker_lock:
+        if not _overlay_worker_started:
+            _overlay_worker_started = True
+            threading.Thread(target=_overlay_worker, daemon=True).start()
+
+def suppress_volume_overlay():
+    """Queue Steam's volume-overlay suppression refcount increment on a
+    dedicated FIFO worker so opening never blocks on CDP."""
+    _ensure_overlay_worker()
+    _overlay_q.put('suppress')
+
+def unsuppress_volume_overlay(sync=False):
+    global _suppress_active
+    _suppress_active = False
+    if sync:
+        _overlay_do_unsuppress()
+        return
+    _ensure_overlay_worker()
+    _overlay_q.put('unsuppress')
 
 def _send_volume(pct, muted):
     pct = max(0, min(100, int(round(pct))))
@@ -4436,9 +4567,9 @@ def end_session(commit):
     cal_open = False
     _step_cancel()
     flush_volume()
-    unsuppress_volume_overlay()
     chosen = session.commit() if commit else (session.cancel() or None)
     session = None
+    unsuppress_volume_overlay()
     mru_push(chosen) if chosen else None
 
 def _close_app(idx):
@@ -5027,7 +5158,7 @@ cv.bind('<Button-4>', on_canvas_wheel)
 cv.bind('<Button-5>', on_canvas_wheel)
 
 def poll_events():
-    global session, alt_down, shift_down, meta_down_at, meta_other, _footer_stamp, volume_open, _focus_stolen, bt_open, _vol_popup_group, _vol_scroll, wifi_open, cal_open, _steal_giveup, _pending_tap_at, _footer_refresh_pending, SCREEN_W, SCREEN_H, middle_down_at, middle_fired
+    global session, alt_down, shift_down, meta_down_at, meta_other, _footer_stamp, volume_open, _focus_stolen, bt_open, _vol_popup_group, _vol_scroll, wifi_open, cal_open, _steal_giveup, _pending_tap_at, _footer_refresh_pending, _footer_refresh_running, _footer_redraw_needed, _theme_redraw_needed, SCREEN_W, SCREEN_H, middle_down_at, middle_fired
     if _exit_requested:
         # From a Tk callback sys.exit() can be swallowed by the
         # mainloop; os._exit after the cleanup work cannot.
@@ -5276,14 +5407,21 @@ def poll_events():
         session._tab_at = _tab0
     # One-shot footer refresh right after a flip: the first paint
     # drew the widget states from memory only (draw_footer
-    # cache_only), so the ~130ms of system reads happen here, with
-    # the UI already visible, instead of delaying the opening.
+    # cache_only), and system reads (bluetoothctl/nmcli/wpctl) run
+    # in a background thread so they never freeze the Tk loop.
     if _footer_refresh_pending:
         _footer_refresh_pending = False
+        if session is not None and not _footer_refresh_running:
+            _footer_refresh_running = True
+            threading.Thread(target=_footer_refresh_worker, daemon=True).start()
+    if _footer_redraw_needed:
+        _footer_redraw_needed = False
         if session is not None:
-            _bt_state(force=True)
-            _wifi_state(force=True)
-            refresh_volume(force=True)
+            draw(session)
+    if _theme_redraw_needed:
+        _theme_redraw_needed = False
+        if session is not None and _PALETTE_CACHE['pal']:
+            session.palette = dict(_PALETTE_CACHE['pal'])
             draw(session)
     # Keep the info footer fresh while a session stays open (the
     # clock/battery otherwise only update on navigation redraws).
@@ -5301,6 +5439,21 @@ def poll_events():
         draw(session)
     root.after(25, poll_events)
 
+_footer_refresh_running = False
+_footer_redraw_needed = False
+
+def _footer_refresh_worker():
+    global _footer_refresh_running, _footer_redraw_needed
+    try:
+        _bt_state(force=True)
+        _wifi_state(force=True)
+        refresh_volume(force=True)
+        _footer_redraw_needed = True
+    except Exception as e:
+        log('footer refresh failed:', e)
+    finally:
+        _footer_refresh_running = False
+
 def _do_cleanup():
     try:
         if session is not None:
@@ -5312,7 +5465,7 @@ def _do_cleanup():
                 set_baselayer(cur)
     except Exception as e:
         log('cleanup err', e)
-    unsuppress_volume_overlay()
+    unsuppress_volume_overlay(sync=True)
     try:
         root.destroy()
     except Exception:
@@ -5358,6 +5511,7 @@ threading.Thread(target=mru_thread, daemon=True).start()
 # pay for it.
 threading.Thread(target=_audio_store_boot, daemon=True).start()
 threading.Thread(target=_prime_net_store, daemon=True).start()
+fetch_theme_palette()  # warm _PALETTE_CACHE in background before first open
 mru_push(focused_app())
 log('daemon ready. FOCUSABLE_APPS =', focusable_apps())
 root.after(25, poll_events)
