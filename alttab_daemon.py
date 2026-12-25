@@ -433,20 +433,23 @@ def evdev_worker(path, seen=None):
     # cleaned up on exit so a device that disconnects/reconnects
     # (Bluetooth sleep, battery swap) on the same node path gets a
     # fresh worker instead of being skipped forever.
+    dev_name = None
     try:
         try:
             dev = InputDevice(path)
         except Exception as e:
             log('evdev open fail', path, e)
             return
-        log('evdev listening:', path, dev.name)
+        dev_name = dev.name
+        log('evdev listening:', path, dev_name)
         try:
             for ev in dev.read_loop():
                 if ev.type == ecodes.EV_KEY:
+                    ts = ev.timestamp()
                     if ev.code in REV:
                         if ev.value != 2:
-                            log('ev', dev.name[:24], REV[ev.code], ev.value)
-                        ev_queue.put((dev.name, REV[ev.code], ev.value))  # 1 press, 2 repeat, 0 release
+                            log('ev', dev_name[:24], REV[ev.code], ev.value)
+                        ev_queue.put((dev_name, REV[ev.code], ev.value, ts))  # 1 press, 2 repeat, 0 release
                     elif ev.value == 1:
                         # Unlisted key (letters, F-keys...): only matters as
                         # "another key was pressed" while Meta is held, so a
@@ -455,11 +458,13 @@ def evdev_worker(path, seen=None):
                         # Super tap. Silent unless Meta is down (no log spam
                         # while typing).
                         if meta_down_at is not None:
-                            log('ev', dev.name[:24], 'OTHER:' + ecodes.KEY.get(ev.code, str(ev.code)))
-                        ev_queue.put((dev.name, 'OTHER', 1))
+                            log('ev', dev_name[:24], 'OTHER:' + ecodes.KEY.get(ev.code, str(ev.code)))
+                        ev_queue.put((dev_name, 'OTHER', 1, ts))
         except Exception as e:
             log('evdev loop end', path, e)
     finally:
+        if dev_name is not None:
+            ev_queue.put((dev_name, 'DEV_DISCONNECT', 0, time.time()))
         if seen is not None:
             seen.discard(path)
             try:
@@ -491,7 +496,7 @@ def mouse_worker(path, seen=None):
             for ev in dev.read_loop():
                 if ev.type == ecodes.EV_KEY and ev.code == ecodes.BTN_MIDDLE:
                     log('ev', dev.name[:24], 'MMID', ev.value)
-                    ev_queue.put((dev.name, 'MMID', ev.value))
+                    ev_queue.put((dev.name, 'MMID', ev.value, ev.timestamp()))
         except Exception as e:
             log('mouse loop end', path, e)
     finally:
@@ -511,30 +516,75 @@ def is_keyboard(path):
     except Exception:
         return False
 
+def _scan_evdev_devices(seen):
+    candidates = sorted(glob.glob('/dev/input/by-id/*event-kbd*')) + \
+                 sorted(glob.glob('/dev/input/event[0-9]*'))
+    for path in candidates:
+        if path in seen:
+            continue
+        # resolve symlinks to avoid double-opening the same node
+        try:
+            real = os.path.realpath(path)
+        except Exception:
+            real = path
+        if real in seen:
+            continue
+        if is_keyboard(path):
+            seen.add(path)
+            seen.add(real)
+            threading.Thread(target=evdev_worker, args=(path, seen), daemon=True).start()
+        elif is_mouse(path):
+            seen.add(path)
+            seen.add(real)
+            threading.Thread(target=mouse_worker, args=(path, seen), daemon=True).start()
+
+def _is_input_uevent(data):
+    return b'SUBSYSTEM=input' in data and (b'ACTION=add' in data or b'ACTION=change' in data)
+
 def evdev_supervisor():
     seen = set()
-    while True:
-        candidates = sorted(glob.glob('/dev/input/by-id/*event-kbd*')) + \
-                     sorted(glob.glob('/dev/input/event[0-9]*'))
-        for path in candidates:
-            if path in seen:
-                continue
-            # resolve symlinks to avoid double-opening the same node
+    _scan_evdev_devices(seen)
+    nl = None
+    try:
+        # NETLINK_KOBJECT_UEVENT (15): instant (<5ms) reconnect when a
+        # Bluetooth keyboard wakes up and recreates /dev/input/event*,
+        # eliminating the old 0-5s sleep blind spot.
+        nl = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, 15)
+        nl.bind((0, 1))
+    except Exception as e:
+        log('evdev netlink unavailable, falling back to poll:', e)
+        if nl is not None:
             try:
-                real = os.path.realpath(path)
+                nl.close()
             except Exception:
-                real = path
-            if real in seen:
-                continue
-            if is_keyboard(path):
-                seen.add(path)
-                seen.add(real)
-                threading.Thread(target=evdev_worker, args=(path, seen), daemon=True).start()
-            elif is_mouse(path):
-                seen.add(path)
-                seen.add(real)
-                threading.Thread(target=mouse_worker, args=(path, seen), daemon=True).start()
-        time.sleep(5)
+                pass
+            nl = None
+    while True:
+        if nl is None:
+            time.sleep(2)
+            _scan_evdev_devices(seen)
+            continue
+        try:
+            rlist, _, _ = select.select([nl], [], [], 30.0)
+            if rlist:
+                need_scan = False
+                # Drain any burst of queued uevents before scanning once.
+                while True:
+                    data = nl.recv(4096)
+                    if _is_input_uevent(data):
+                        need_scan = True
+                    r2, _, _ = select.select([nl], [], [], 0.0)
+                    if not r2:
+                        break
+                if need_scan:
+                    time.sleep(0.05)  # let udev finish creating node / perms
+                    _scan_evdev_devices(seen)
+            else:
+                _scan_evdev_devices(seen)  # 30s safety rescan
+        except Exception as e:
+            log('evdev netlink loop error:', e)
+            time.sleep(2)
+            _scan_evdev_devices(seen)
 
 # ---------------- touchscreen edge gestures ----------------
 # Read-only evdev (no grab) on the multitouch node: the same touch
@@ -1092,7 +1142,7 @@ def touch_worker(path, seen=None):
                         if dx + dy < 40:
                             s['fired'] = True
                             log('touch gesture corners-tap -> open switcher')
-                            ev_queue.put((dev.name, 'TOUCH', 1))
+                            ev_queue.put((dev.name, 'TOUCH', 1, ev.timestamp()))
             elif ev.code in (ecodes.ABS_MT_POSITION_X, ecodes.ABS_MT_POSITION_Y):
                 s = slots.get(cur_slot)
                 if s is None:
@@ -1117,18 +1167,18 @@ def touch_worker(path, seen=None):
                         if (sy - y0) >= TRAVEL_PX and abs(sx - x0) < 220:
                             s['fired'] = True
                             log('touch menu gesture MT -> HOME')
-                            ev_queue.put((dev.name, 'MENU_HOME', 1))
+                            ev_queue.put((dev.name, 'MENU_HOME', 1, ev.timestamp()))
                     elif s['zone'] in ('ML', 'MR'):
                         horiz = (sx - x0) if s['zone'] == 'ML' else (x0 - sx)
                         if horiz >= TRAVEL_PX and abs(sy - y0) < 220:
                             s['fired'] = True
                             which = 'MAIN' if s['zone'] == 'ML' else 'QA'
                             log('touch menu gesture', s['zone'], '->', which)
-                            ev_queue.put((dev.name, 'MENU_' + which, 1))
+                            ev_queue.put((dev.name, 'MENU_' + which, 1, ev.timestamp()))
                     elif gesture_triggered(s['zone'], s['start'], sx, sy):
                         s['fired'] = True
                         log('touch gesture', GESTURE_MODE, '-> open switcher')
-                        ev_queue.put((dev.name, 'TOUCH', 1))
+                        ev_queue.put((dev.name, 'TOUCH', 1, ev.timestamp()))
     except Exception as e:
         log('touch loop end', path, e)
     if seen is not None:
@@ -5005,7 +5055,15 @@ def poll_events():
             middle_fired = True  # this press started with a session open: consume it
     try:
         while True:
-            devname, name, val = ev_queue.get_nowait()
+            devname, name, val, ts = ev_queue.get_nowait()
+            # Device disconnected: clear any modifier held on that device
+            # so a BT sleep mid-Alt never leaves alt_down/shift_down stuck.
+            if name == 'DEV_DISCONNECT':
+                alt_devices.discard(devname)
+                shift_devices.discard(devname)
+                alt_down = bool(alt_devices)
+                shift_down = bool(shift_devices)
+                continue
             # --- touch edge gestures for the Steam menus (CDP) ---
             if name in ('MENU_MAIN', 'MENU_QA', 'MENU_HOME'):
                 if val == 1 and session is None:
@@ -5059,10 +5117,10 @@ def poll_events():
                     # Tap duration = first Tab press -> Alt release:
                     # the exact quantity the tolerance window uses.
                     _t0 = getattr(session, '_tab_at', None) or session._opened_at
-                    log('alt+tab tap %.0fms' % ((time.time() - _t0) * 1000))
+                    log('alt+tab tap %.0fms' % ((ts - _t0) * 1000))
                     end_session(commit=True)
                 elif val == 0 and not alt_down and _pending_tap_at is not None:
-                    _dt = (time.time() - _pending_tap_at) * 1000
+                    _dt = max(0.0, (ts - _pending_tap_at) * 1000)
                     _pending_tap_at = None
                     log('alt+tab tap %.0fms' % _dt)
                     _direct_commit_prev(_dt)
@@ -5189,11 +5247,10 @@ def poll_events():
                         _ensure_sel_visible(session)
                         draw(session)
                 else:
-                    # Tolerance window: do not build the session
-                    # (captures/CDP) unless Alt stays held 120ms.
-                    # A quicker release commits direct (see LALT
-                    # handler via _direct_commit_prev).
-                    _pending_tap_at = time.time()
+                    # Tolerance window: record the kernel evdev timestamp
+                    # so a Tk stall past 120ms never turns a quick tap
+                    # into a full Session open once the queue drains.
+                    _pending_tap_at = ts
     except queue.Empty:
         pass
     # Silent give-up after a persistent focus steal (see
