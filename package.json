@@ -1,6 +1,6 @@
 {
   "name": "decky-alt-tab",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "description": "Decky plugin that adds a Windows-style Alt+Tab window switcher with live thumbnails to SteamOS Game Mode.",
   "type": "module",
   "scripts": {
