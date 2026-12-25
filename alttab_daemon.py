@@ -1726,11 +1726,17 @@ def fetch_icon_path(appid, win, class_candidates=(), pid=None):
                         f.write(bytes(buf))
     except Exception as e:
         log('icon _NET_WM_ICON fail', appid, e)
-    # 2) Steam librarycache PNG fallback
+    # 2) Steam librarycache PNG fallback (+ custom SteamGridDB icon)
     if path is None:
         cand = os.path.expanduser('~/.local/share/Steam/appcache/librarycache/%s.png' % appid)
         if os.path.exists(cand):
             path = cand
+    if path is None:
+        grid_icons = _glob_steam_files(os.path.join(_STEAM_ROOT, 'userdata', '*', 'config', 'grid'), '%s_icon' % appid)
+        if grid_icons:
+            dst = os.path.join(ICON_DIR, '%s_%s_grid_icon.png' % (appid, win))
+            path = rasterize_to_png(grid_icons[0], dst) or grid_icons[0]
+            log('icon via grid', appid, grid_icons[0], '->', path)
     # 3) Freedesktop icon theme by WM_CLASS (e.g. orca-ide)
     if path is None and class_candidates:
         src = theme_icon_file(list(class_candidates))
@@ -1772,7 +1778,35 @@ def fetch_icon_path(appid, win, class_candidates=(), pid=None):
     return path
 
 THUMB_TTL = int(os.environ.get('ALTTAB_THUMB_TTL', '300'))
+THUMB_BOXW, THUMB_BOXH = 184, 116
 LAYOUT = os.environ.get('ALTTAB_LAYOUT', 'thumbs').lower()
+_STEAM_ROOT = os.path.expanduser('~/.local/share/Steam')
+_ART_EXTS = ('png', 'jpg', 'jpeg', 'webp')
+_BLACK_TS = {}  # (appid, win) -> last timestamp XGetImage returned all-black
+_thumb_q = queue.Queue()
+_thumbs_dirty = False
+
+def _glob_steam_files(base_dir, stem):
+    hits = []
+    for ext in _ART_EXTS:
+        hits.extend(glob.glob(os.path.join(base_dir, '%s.%s' % (stem, ext))))
+    return sorted(hits)
+
+def _find_steam_art(appid):
+    """Local horizontal artwork (no network): SteamGridDB custom grid
+    first, then official Steam librarycache header/hero."""
+    grid_dir = os.path.join(_STEAM_ROOT, 'userdata', '*', 'config', 'grid')
+    for stem in (appid, appid + '_hero'):
+        hits = _glob_steam_files(grid_dir, stem)
+        if hits:
+            return hits[0]
+    lc_dir = os.path.join(_STEAM_ROOT, 'appcache', 'librarycache', appid)
+    for stem in ('library_header', 'header', 'library_hero'):
+        for pat in (os.path.join(lc_dir, '*'), lc_dir):
+            hits = _glob_steam_files(pat, stem)
+            if hits:
+                return hits[0]
+    return None
 
 def _ppm_all_black(path):
     """True if a P6 PPM we wrote contains only black pixels
@@ -1835,40 +1869,68 @@ def _sample_ximage_rgb(img_ptr, w, h, tw, th):
             di += 3
     return pixels, any(pixels)
 
-def capture_thumb(appid, win):
-    """Snapshot a window via XGetImage -> scaled PPM -> Tk PhotoImage (or None).
+def _load_photo_cached(path, check_black=False):
+    """Tk-thread-only PhotoImage loader backed by _IMG_CACHE keyed on path."""
+    mt = os.path.getmtime(path)
+    ck = (path, 0)
+    cached_img = _img_cache_get(ck, mt)
+    if cached_img is not None:
+        return cached_img, mt
+    if check_black and _ppm_all_black(path):
+        return None, mt
+    pimg = tk.PhotoImage(file=path)
+    _img_cache_put(ck, mt, pimg)
+    return pimg, mt
 
-    Per-app TTL cache: a thumbnail file younger than THUMB_TTL seconds is
-    reused as-is; each app has its own timer (file mtime), so Alt+Tab
-    stays instant and only expired apps are re-captured. Filenames are
-    fixed per (appid, window), so nothing accumulates on disk.
-    """
+def _load_cached_thumb(appid, win):
+    """Return (PhotoImage_or_None, is_fresh) from disk/memory thumb cache."""
     cache_path = os.path.join(ICON_DIR, 'thumb_%s_%s.ppm' % (appid, win))
     try:
-        if os.path.exists(cache_path):
-            mt = os.path.getmtime(cache_path)
-            if time.time() - mt < THUMB_TTL:
-                ck = (cache_path, 0)
-                cached_img = _img_cache_get(ck, mt)
-                if cached_img is not None:
-                    log('thumb cache hit', appid)
-                    return cached_img
-                if _ppm_all_black(cache_path):
-                    # A previously cached all-black frame (direct-scanout
-                    # game whose X window buffer reads back empty):
-                    # drop it and recapture instead of serving black.
-                    log('thumb cache black, recapturing', appid)
-                    try:
-                        os.remove(cache_path)
-                    except Exception:
-                        pass
-                else:
-                    log('thumb cache hit', appid)
-                    pimg = tk.PhotoImage(file=cache_path)
-                    _img_cache_put(ck, mt, pimg)
-                    return pimg
+        if not os.path.exists(cache_path):
+            return None, False
+        pimg, mt = _load_photo_cached(cache_path, check_black=True)
+        if pimg is None:
+            try:
+                os.remove(cache_path)
+            except Exception:
+                pass
+            return None, False
+        return pimg, (time.time() - mt < THUMB_TTL)
     except Exception:
-        pass
+        return None, False
+
+def _load_steam_art_thumb(appid):
+    """Scale local Steam/SteamGridDB horizontal art once to THUMB_BOXW x THUMB_BOXH."""
+    src = _find_steam_art(appid)
+    if not src:
+        return None
+    dst = os.path.join(ICON_DIR, 'art_%s.png' % appid)
+    tmp = dst + '.tmp'
+    try:
+        if os.path.exists(dst) and os.path.getmtime(dst) >= os.path.getmtime(src):
+            pimg, _mt = _load_photo_cached(dst)
+            return pimg
+        import gi
+        gi.require_version('GdkPixbuf', '2.0')
+        from gi.repository import GdkPixbuf
+        pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(src, THUMB_BOXW, THUMB_BOXH, True)
+        pb.savev(tmp, 'png', [], [])
+        os.replace(tmp, dst)
+        pimg, _mt = _load_photo_cached(dst)
+        return pimg
+    except Exception as e:
+        log('steam art load fail', appid, src, e)
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+        return None
+
+def _capture_thumb_to_disk(appid, win):
+    """Worker-thread-safe XGetImage -> scaled PPM atomic write.
+    Returns written path on success, or None (black/unavailable)."""
+    path = os.path.join(ICON_DIR, 'thumb_%s_%s.ppm' % (appid, win))
+    tmp = path + '.tmp'
     try:
         lib = _xlib()
         with _DPY_LOCK[':1']:
@@ -1889,8 +1951,7 @@ def capture_thumb(appid, win):
             if not img:
                 return None
             try:
-                BOXW, BOXH = 184, 116
-                s = min(BOXW / w, BOXH / h)
+                s = min(THUMB_BOXW / w, THUMB_BOXH / h)
                 tw = max(1, round(w * s)); th = max(1, round(h * s))
                 sampled = _sample_ximage_rgb(img, w, h, tw, th)
                 if sampled is not None:
@@ -1913,86 +1974,57 @@ def capture_thumb(appid, win):
                 lib.XDestroyImage(img)
         if not any_nonzero:
             # Direct-scanout window (typical Vulkan/Proton game):
-            # gamescope never produces a CPU-readable copy, so
-            # XGetImage reads back pure black. Don't cache it (it
-            # would poison the TTL cache); fall back to the icon.
+            # remember briefly so we keep Steam/SteamGridDB art or icon
+            # without repeatedly reading back empty frames.
+            _BLACK_TS[(appid, win)] = time.time()
             log('capture_thumb black (scanout window), skipping', appid)
             return None
-        path = os.path.join(ICON_DIR, 'thumb_%s_%s.ppm' % (appid, win))
-        with open(path, 'wb') as f:
+        _BLACK_TS.pop((appid, win), None)
+        with open(tmp, 'wb') as f:
             f.write(buf)
-        pimg = tk.PhotoImage(file=path)
-        try:
-            _img_cache_put((path, 0), os.path.getmtime(path), pimg)
-        except Exception:
-            pass
-        return pimg
+        os.replace(tmp, path)
+        return path
     except Exception as e:
         log('capture_thumb fail', appid, win, e)
-        return None
-
-def capture_thumb_focused(appid, win):
-    """Thumbnail for the currently-focused app via a composited
-    frame grab (`gamescopectl screenshot`) instead of XGetImage.
-    Direct-scanout games read back pure black through their X
-    window, but gamescope's screenshot always sees the presented
-    frame. Only usable for the app visible before the baselayer
-    flip (the current app when the switcher opens); writes into
-    the same per-app TTL cache as capture_thumb."""
-    cache_path = os.path.join(ICON_DIR, 'thumb_%s_%s.ppm' % (appid, win))
-    tmp_png = cache_path + '.shot.png'
-    try:
-        env = _audio_env()
-        env['WAYLAND_DISPLAY'] = os.path.join(
-            env.get('XDG_RUNTIME_DIR') or ('/run/user/%d' % os.getuid()),
-            'gamescope-0')
-        r = subprocess.run(['gamescopectl', 'screenshot', tmp_png, '3'],
-                           capture_output=True, text=True, timeout=6, env=env)
-        if r.returncode != 0:
-            log('focused capture failed', appid,
-                ((r.stderr or '') + (r.stdout or '')).strip()[:120])
-            return None
-        # gamescopectl is fire-and-forget: gamescope writes the
-        # PNG asynchronously (~immediately, but after the command
-        # returns), so poll until the file lands and settles.
-        deadline = time.time() + 3
-        last_size = -1
-        while time.time() < deadline:
-            try:
-                size = os.path.getsize(tmp_png)
-            except OSError:
-                size = -1
-            if size > 0 and size == last_size:
-                break
-            last_size = size
-            time.sleep(0.05)
-        else:
-            log('focused capture timed out', appid)
-            return None
-        img = tk.PhotoImage(file=tmp_png)
-        # Integer subsample down to roughly the 184x116 thumb box
-        # (a 1280x800 frame lands at ~183x114 with factor 7).
-        f = max(1, math.ceil(max(img.width() / 184, img.height() / 116)))
-        if f > 1:
-            img = img.subsample(f, f)
-        img.write(cache_path, format='ppm')
-        if _ppm_all_black(cache_path):
-            log('focused capture black, skipping', appid)
-            try:
-                os.remove(cache_path)
-            except Exception:
-                pass
-            return None
-        log('thumb focused capture', appid, '%dx%d' % (img.width(), img.height()))
-        return tk.PhotoImage(file=cache_path)
-    except Exception as e:
-        log('capture_thumb_focused fail', appid, e)
-        return None
-    finally:
         try:
-            os.remove(tmp_png)
+            os.remove(tmp)
         except Exception:
             pass
+        return None
+
+def _thumb_refresh_worker(sess, jobs):
+    """Refresh stale/missing composited app thumbnails off the Tk thread."""
+    for appid, win in jobs:
+        if session is not sess:
+            return
+        path = _capture_thumb_to_disk(appid, win)
+        if path and session is sess:
+            _thumb_q.put((sess, appid, path))
+
+def _drain_thumbs():
+    """Main-thread: load refreshed PPM thumbnails into the active session."""
+    global _thumbs_dirty
+    updated = False
+    while True:
+        try:
+            sess, appid, path = _thumb_q.get_nowait()
+        except queue.Empty:
+            break
+        if sess is not session or appid not in session.apps:
+            continue
+        try:
+            pimg, _mt = _load_photo_cached(path, check_black=True)
+            if pimg is not None:
+                session.thumbs[appid] = pimg
+                session._refs.append(pimg)
+                updated = True
+        except Exception as e:
+            log('thumb reload fail', appid, e)
+    if updated:
+        _thumbs_dirty = True
+    if session is None:
+        _thumbs_dirty = False
+    return _thumbs_dirty
 
 def load_icon_image(path, target=44):
     try:
@@ -2053,6 +2085,7 @@ class Session:
         self.small_images = {}
         self.thumbs = {}
         self._refs = []
+        stale_jobs = []
         for appid in self.apps:
             _n, win, classes, pid = info.get(appid, (None, None, [], None))
             path = fetch_icon_path(appid, win, classes, pid) if win else None
@@ -2064,15 +2097,15 @@ class Session:
             if simg is not None:
                 self.small_images[appid] = simg
                 self._refs.append(simg)
-            thumb = capture_thumb(appid, win) if (win and LAYOUT == 'thumbs') else None
-            if thumb is None and win and appid == self.current and LAYOUT == 'thumbs':
-                # XGetImage came back black/missing for the app
-                # that is currently visible: grab its real frame
-                # from gamescope's composited screenshot instead.
-                thumb = capture_thumb_focused(appid, win)
-            if thumb is not None:
-                self.thumbs[appid] = thumb
-                self._refs.append(thumb)
+            if win and LAYOUT == 'thumbs':
+                thumb, is_fresh = _load_cached_thumb(appid, win)
+                if thumb is None:
+                    thumb = _load_steam_art_thumb(appid)
+                if thumb is not None:
+                    self.thumbs[appid] = thumb
+                    self._refs.append(thumb)
+                if not is_fresh and time.time() - _BLACK_TS.get((appid, win), 0.0) >= max(THUMB_TTL, 60):
+                    stale_jobs.append((appid, win))
         prev = next((a for a in hist if a != self.current), None)
         if sticky:
             self.sel = self.apps.index(self.current) if self.current in self.apps else 0
@@ -2092,6 +2125,9 @@ class Session:
         root.update()
         set_baselayer([APPID] + self.saved)
         self._opened_at = time.time()
+        if stale_jobs:
+            threading.Thread(target=_thumb_refresh_worker, args=(self, stale_jobs),
+                             daemon=True).start()
         if FOOTER:
             # First paint used cached footer states; refresh them for
             # real on the next poll tick, with the UI already visible.
@@ -5224,7 +5260,7 @@ cv.bind('<Button-4>', on_canvas_wheel)
 cv.bind('<Button-5>', on_canvas_wheel)
 
 def poll_events():
-    global session, alt_down, shift_down, meta_down_at, meta_other, _footer_stamp, volume_open, _vol_drag, _vol_drag_app, _focus_stolen, bt_open, _footer_pressed, _press_info, _vol_popup_group, _vol_scroll, wifi_open, _wifi_scroll, cal_open, _sw_x_pending, _steal_giveup, _pending_tap_at, _footer_refresh_pending, _footer_refresh_running, _footer_redraw_needed, _theme_redraw_needed, SCREEN_W, SCREEN_H, middle_down_at, middle_fired
+    global session, alt_down, shift_down, meta_down_at, meta_other, _footer_stamp, volume_open, _vol_drag, _vol_drag_app, _focus_stolen, bt_open, _footer_pressed, _press_info, _vol_popup_group, _vol_scroll, wifi_open, _wifi_scroll, cal_open, _sw_x_pending, _steal_giveup, _pending_tap_at, _footer_refresh_pending, _footer_refresh_running, _footer_redraw_needed, _theme_redraw_needed, _thumbs_dirty, SCREEN_W, SCREEN_H, middle_down_at, middle_fired
     if _exit_requested:
         # From a Tk callback sys.exit() can be swallowed by the
         # mainloop; os._exit after the cleanup work cannot.
@@ -5515,6 +5551,10 @@ def poll_events():
         draw(session)
     # Per-app volume poll (2s thread): redraw only on change.
     if _drain_apps() and session is not None and volume_open:
+        draw(session)
+    # Background XGetImage thumb refreshes (stale-while-revalidate).
+    if _drain_thumbs() and session is not None and not (_vol_drag or _vol_drag_app or _press_info):
+        _thumbs_dirty = False
         draw(session)
     root.after(25, poll_events)
 
