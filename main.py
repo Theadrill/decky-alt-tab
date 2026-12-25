@@ -301,15 +301,15 @@ class _DaemonManager:
         if os.path.exists(xauth):
             env["XAUTHORITY"] = xauth
         try:
-            logf = open(self._log_path(), "a", buffering=1)
-            self.proc = subprocess.Popen(
-                [py, daemon],
-                stdout=subprocess.DEVNULL,
-                stderr=logf,
-                env=env,
-                cwd=os.path.dirname(daemon) or None,
-                start_new_session=True,
-            )
+            with open(self._log_path(), "a", buffering=1) as logf:
+                self.proc = subprocess.Popen(
+                    [py, daemon],
+                    stdout=subprocess.DEVNULL,
+                    stderr=logf,
+                    env=env,
+                    cwd=os.path.dirname(daemon) or None,
+                    start_new_session=True,
+                )
             self.enabled = True
             self.last_error = ""
             self._last_start = time.time()

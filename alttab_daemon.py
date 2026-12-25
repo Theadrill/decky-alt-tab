@@ -1560,7 +1560,8 @@ def load_shortcut_icons():
     if not paths:
         return []
     try:
-        data = open(paths[0], 'rb').read()
+        with open(paths[0], 'rb') as f:
+            data = f.read()
     except Exception:
         return []
     pos = 0
@@ -1745,7 +1746,8 @@ def fetch_icon_path(appid, win, class_candidates=(), pid=None):
         except Exception:
             pass
         try:
-            raw = open('/proc/%s/cmdline' % pid, 'rb').read()
+            with open('/proc/%s/cmdline' % pid, 'rb') as f:
+                raw = f.read()
             cands += [c.decode('utf-8', 'ignore') for c in raw.split(b'\x00') if c]
         except Exception:
             pass
@@ -2492,8 +2494,10 @@ def read_battery():
     battery (BAT1 on the Steam Deck), or None."""
     for cap in sorted(glob.glob('/sys/class/power_supply/BAT*/capacity')):
         try:
-            pct = max(0, min(100, int(open(cap).read().strip())))
-            status = open(os.path.join(os.path.dirname(cap), 'status')).read().strip()
+            with open(cap) as f:
+                pct = max(0, min(100, int(f.read().strip())))
+            with open(os.path.join(os.path.dirname(cap), 'status')) as f:
+                status = f.read().strip()
             return pct, status
         except Exception:
             continue
@@ -5220,7 +5224,7 @@ cv.bind('<Button-4>', on_canvas_wheel)
 cv.bind('<Button-5>', on_canvas_wheel)
 
 def poll_events():
-    global session, alt_down, shift_down, meta_down_at, meta_other, _footer_stamp, volume_open, _vol_drag, _focus_stolen, bt_open, _vol_popup_group, _vol_scroll, wifi_open, cal_open, _steal_giveup, _pending_tap_at, _footer_refresh_pending, _footer_refresh_running, _footer_redraw_needed, _theme_redraw_needed, SCREEN_W, SCREEN_H, middle_down_at, middle_fired
+    global session, alt_down, shift_down, meta_down_at, meta_other, _footer_stamp, volume_open, _vol_drag, _vol_drag_app, _focus_stolen, bt_open, _footer_pressed, _press_info, _vol_popup_group, _vol_scroll, wifi_open, _wifi_scroll, cal_open, _sw_x_pending, _steal_giveup, _pending_tap_at, _footer_refresh_pending, _footer_refresh_running, _footer_redraw_needed, _theme_redraw_needed, SCREEN_W, SCREEN_H, middle_down_at, middle_fired
     if _exit_requested:
         # From a Tk callback sys.exit() can be swallowed by the
         # mainloop; os._exit after the cleanup work cannot.
@@ -5454,10 +5458,21 @@ def poll_events():
     if _steal_giveup and session is not None:
         _steal_giveup = False
         _focus_stolen = False
-        flush_volume()
-        unsuppress_volume_overlay()
+        _sw_x_pending = None
         volume_open = False
         _vol_drag = False
+        _vol_drag_app = None
+        bt_open = False
+        _footer_pressed = None
+        _press_info = None
+        _vol_popup_group = None
+        _vol_scroll = 0
+        wifi_open = False
+        _wifi_scroll = 0
+        cal_open = False
+        _step_cancel()
+        flush_volume()
+        unsuppress_volume_overlay()
         log('session silently closed after steal (baselayer untouched)')
         session = None
     # Alt+Tab tolerance: Alt still held 120ms after the first
