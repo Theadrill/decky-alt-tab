@@ -110,13 +110,44 @@ Verificado em `/proc/815846/limits`:
 - Teste unitário da fila FIFO `_overlay_worker` (`suppress` seguido imediatamente de `unsuppress`).
 - Deploy ao vivo somente após autorização do usuário (sincronizar `alttab_daemon.py` + `SIGTERM` apenas no daemon; `main.py` entra na próxima recarga do plugin).
 
+#### Resultados reais da Fase 1 (1h e 17h30 em uso real — 24–25/12/2026)
+- **Page faults de subprocessos filhos (`cminflt`)**: `6.196.357 → 63.141` (**98× menos** em 1h).
+- **Major page faults de swap (`majflt`)**: `3.189 → 128` (**25× menos** em 1h).
+- **`evdev_supervisor()` (`AF_NETLINK`)**: `0.0%` CPU (`00:00:00` tanto em 1h quanto em 17h30).
+- **Trocas rápidas**: `56 ms`, `60 ms`, `89 ms`, `103 ms` limpas, sem falso disparo de `Session()`.
+- **Estabilidade em 17h30 contínuas** (`PID 899774`): sem crash, sem órfão, `11` threads e `16` FDs abertos (sem vazamento).
+- **Achados da auditoria de QA da Fase 1 (recomendado corrigir antes da Fase 2)**:
+  1. **Falso `focus stolen` na abertura** (`14×` registrados no log após a Fase 1): o `PropertyNotify` no `mru_thread` acorda imediatamente após `set_baselayer()`, antes do gamescope atualizar `GAMESCOPE_FOCUSED_APP` para `777001`, marcando `_focus_stolen = True` indevidamente durante a transição.
+  2. **`XInitThreads()` chamado depois de `tk.Tk()`**: `_xlib()` só executa na primeira chamada X11 (após `root = _make_root()`), em vez de antes de abrir a primeira conexão X11 da janela Tk.
+  3. **`_IMG_CACHE` acumulando cópias antigas**: a chave inclui `mtime` (`(path, mtime, target)` / `(cache_path, mtime)`). A cada renovação do arquivo de thumb, uma nova entrada é adicionada em vez de sobrescrever a entrada antiga do mesmo caminho — podendo preencher os 64 slots com versões velhas dos mesmos apps e expulsar ícones.
+  4. **Corrida sem lock em `_overlay_worker` / `_overlay_do_unsuppress(sync=True)`**: no shutdown, duas threads podem acessar `_overlay_ref_held` simultaneamente.
+  5. **Corrida em `refresh_volume(force=True)`**: leitura disparada em background logo ao abrir pode retornar depois que o usuário começou a arrastar o volume e sobrescrever o valor local por um instante.
+  6. **Grupo `AF_NETLINK`**: atualmente escuta grupo `1` (`KERNEL`); mudar para grupo `2` (`UDEV`, já validado sem root) garante que o evento chegue após o udev aplicar as permissões do grupo `deck`.
+  7. **Faxina menor**: limpar `_pending_tap_at` em `DEV_DISCONNECT` e remover a cache duplicada `_X11` em favor de `_DPY[':1']` (com reconexão segura).
+
 ---
 
 ### Fase 2 — Pendente (exige decisão de UX)
-Foco exclusivo em **`capture_thumb_focused()` (`gamescopectl screenshot`)** para apps direct-scanout (ex.: Forza Horizon 1):
-- **Opção A**: capturar periodicamente em background enquanto o app está focado e o cache está próximo de expirar (mantendo a abertura instantânea com cache pronto).
-- **Opção B**: abrir instantaneamente com o ícone do jogo e não disparar `gamescopectl screenshot` de forma síncrona no Alt+Tab.
-- **Opção C**: manter captura sob demanda, mas com timeout curto ou toggle opcional nas configurações.
+Foco exclusivo em **`capture_thumb_focused()` (`gamescopectl screenshot`)** para apps direct-scanout (ex.: Forza Horizon 1) e dois ganhos complementares medidos após 1h de uso real.
+
+#### Restrição física e bug adicional observado
+- Jogos Vulkan/Proton em *direct scanout* vêm **100% pretos** no `XGetImage`; o único modo de capturar o frame real é `gamescopectl screenshot`, que fotografa **o que está visível na tela** (portanto não pode rodar depois que o switcher aparece por cima).
+- No log de 1h pós-Fase 1, o app `306130` registrou **`focused capture black, skipping 306130` duas vezes seguidas**: `capture_thumb_focused()` não guarda cooldown quando falha ou retorna preto, repetindo o `gamescopectl screenshot` completo em toda abertura. Além disso, o PNG 1280×800 é decodificado via `tk.PhotoImage`, inflando a heap do Tcl/Tk.
+
+#### Opções de design para `capture_thumb_focused()`
+- **Opção 1 (Recomendada) — Captura oportunística em background (0 ms na abertura)**:
+  - No Alt+Tab, **nunca** chama `gamescopectl screenshot`: abre imediatamente usando a última miniatura em cache (mesmo vencida) ou o ícone do jogo.
+  - Em thread de fundo enquanto o usuário está no jogo (`session is None`): captura apenas quando o app focado já está há `≥ 3 s` na tela (evita telas pretas de transição), já foi identificado como direct-scanout ou está com cache vencido (`THUMB_TTL`, piso mínimo `≥ 30 s` mesmo se `thumb_ttl = 0`), e respeitando cooldown de `~30 s` quando vier preto/falhar.
+  - Converte e redimensiona fora do Tk via `GdkPixbuf.Pixbuf.new_from_file_at_scale(..., 184, 116, True)` (já presente no SteamOS e usado nos ícones) → zero trabalho de PNG na thread Tk e menor uso da heap Tcl/Tk.
+  - *Trade-off*: mantém preview de jogos direct-scanout; roda `gamescopectl` 1× por `THUMB_TTL` durante o jogo (possível micro-stutter de 1 frame a cada 5 min em jogos pesados).
+- **Opção 2 — Desligar `gamescopectl screenshot` (só `XGetImage` + ícone)**:
+  - Remove `capture_thumb_focused()`. Jogos direct-scanout usam sempre o ícone no card; apps compositados (Chrome, launchers) seguem com miniatura ao vivo via `XGetImage` (`~8 ms`).
+  - *Trade-off*: `0 ms` na abertura e zero micro-stutter no gameplay, ao custo de não mostrar miniatura ao vivo de jogos direct-scanout.
+- **Descartado — `gamescopectl` síncrono com timeout curto (ex.: 300 ms)**: sob carga pesada ele leva `> 500 ms–2 s`, então trava a abertura e ainda falha por timeout sem imagem.
+
+#### Pontos extras planejados para a Fase 2 (independentes da escolha acima)
+1. **Filtro de `XPropertyEvent.atom == focused_atom` no `mru_thread`**: em 1h real o `mru_thread` ainda usou `0.4%` CPU (`16 s` em 1h; `1m45s` em 17h30) porque o gamescope altera outras propriedades na root `:0` (FPS, cursor, etc.) e acordava a thread à toa. Filtrar pelo `focused_atom` derruba o custo para `~0.0%` e ajuda a eliminar acordadas espúrias.
+2. ***Stale-while-revalidate* também no `XGetImage` (apps compositados)**: quando a miniatura em cache de um app compositado vencer o `THUMB_TTL`, abrir imediatamente exibindo o thumb antigo e atualizar via `XGetImage` em background logo em seguida — abertura 100% livre de captura síncrona mesmo quando todos os caches expiram juntos.
 
 ---
 
@@ -125,10 +156,13 @@ Foco exclusivo em **`capture_thumb_focused()` (`gamescopectl screenshot`)** para
 | Sintoma | Onde verificar primeiro | Fallback / Reversão |
 |---|---|---|
 | Switcher não lista apps, não troca janela ou `focused_app()` retorna `None` | `_xlib()`, `_x11_get_cardinals()`, `_x11_set_cardinals()`, `_x11_get_window_name()` / `_x11_get_wm_class()` em `alttab_daemon.py` (checar `format=32` `c_ulong` e erro de `XOpenDisplay`) | Todas as funções caem para `xprop()` em exceção; reverter commit do Bloco 1 |
-| Uso alto de CPU ocioso ou detecção de roubo de foco falhou | `mru_thread()` (`dpy_mru`, `PropertyChangeMask`, `select.select`) | Reverter bloco do `PropertyChangeMask` para `focused_app()` + `sleep(0.25)` |
-| Teclado BT não reconecta ou `Alt` fica "preso" | `evdev_supervisor()` (`AF_NETLINK` proto `15`), `_scan_evdev_devices()`, evento `DEV_DISCONNECT` em `evdev_worker()` | Reverter commit do Bloco 2 |
-| Troca rápida dispara switcher ou ignora toque | Empacotamento/desempacotamento 4-tupla `(devname, name, val, ts)` em `ev_queue` e checagem pós-dreno de `120 ms` em `poll_events()` | Confirmar domínio `CLOCK_REALTIME` entre `ev.timestamp()` e `time.time()` |
-| OSD de volume nativo da Steam aparece por cima ou não some | `_overlay_worker()` / `_overlay_q` / `_overlay_ref_held` / `_suppress_active` em `alttab_daemon.py` | Checar logs `volume overlay suppressed/unsuppressed`; reverter Bloco 3 |
-| Tema ou footer não atualizam ao abrir | `_theme_refresh_running`/`_theme_redraw_needed` e `_footer_refresh_running`/`_footer_redraw_needed` em `poll_events()` | Verificar se `draw(session)` está sendo disparado apenas na thread Tk |
+| Uso alto de CPU ocioso ou detecção de roubo de foco falhou / falso `focus stolen` na abertura | `mru_thread()` (`dpy_mru`, `PropertyChangeMask`, filtro `focused_atom`, `select.select`) | Reverter bloco do `PropertyChangeMask` para `focused_app()` + `sleep(0.25)` |
+| Crash aleatório raro de Xlib/Tk com múltiplas threads | Ordem de `_xlib()` / `XInitThreads()` em relação a `root = _make_root()` (`tk.Tk()`) | Mover chamada de `XInitThreads()` para antes de `tk.Tk()` |
+| Teclado BT não reconecta ou `Alt` fica "preso" | `evdev_supervisor()` (`AF_NETLINK` proto `15`, grupo `1` vs `2` `UDEV`), `_scan_evdev_devices()`, evento `DEV_DISCONNECT` em `evdev_worker()` | Reverter commit do Bloco 2 |
+| Troca rápida dispara switcher ou ignora toque | Empacotamento/desempacotamento 4-tupla `(devname, name, val, ts)` em `ev_queue`, checagem pós-dreno de `120 ms` em `poll_events()` e limpeza de `_pending_tap_at` em `DEV_DISCONNECT` | Confirmar domínio `CLOCK_REALTIME` entre `ev.timestamp()` e `time.time()` |
+| OSD de volume nativo da Steam aparece por cima ou não some | `_overlay_worker()` / `_overlay_q` / `_overlay_ref_held` / `_suppress_active` (lock no caminho `sync=True`) em `alttab_daemon.py` | Checar logs `volume overlay suppressed/unsuppressed`; reverter Bloco 3 |
+| Tema, footer ou slider de volume pulam/não atualizam ao abrir | `_theme_refresh_running`/`_theme_redraw_needed`, `_footer_refresh_running`/`_footer_redraw_needed` e corrida em `refresh_volume(force=True)` | Verificar se `draw(session)` roda apenas na thread Tk e se leitura antiga não sobrescreve drag |
+| Memória cresce ou ícones somem do cache | `_IMG_CACHE` (usar chave estável por caminho e guardar `mtime` no valor, não na chave) | Reverter para `tk.PhotoImage(file=...)` direto |
 | Miniaturas com cores trocadas ou corrompidas | `class _XImage` e guarda de `byte_order`/`bits_per_pixel`/máscaras em `capture_thumb()` | Forçar fallback para `lib.XGetPixel` |
+| Captura de app direct-scanout fica lenta ou repete erro `black` | `capture_thumb_focused()` (`gamescopectl screenshot`, cooldown de falha/preto) | Desativar captura focada (Opção 2) ou mover para background (Opção 1) |
 | Daemon consome RAM extra (~14 MB em `/tmp/_MEI*`) | `env.pop("LD_LIBRARY_PATH", None)` em `main.py` (`_DaemonManager.start`) | Conferir `tr '\0' '\n' < /proc/<PID>/environ \| grep LD_` após restart do plugin |
