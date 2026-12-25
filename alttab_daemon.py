@@ -202,6 +202,26 @@ _ATOM_CACHE = {}  # (disp, name) -> Atom
 _XA_CARDINAL = 6
 _PROP_MODE_REPLACE = 0
 _PROPERTY_CHANGE_MASK = 0x400000
+_PROPERTY_NOTIFY = 28
+
+class _XPropertyEvent(ctypes.Structure):
+    _fields_ = [
+        ('type', ctypes.c_int),
+        ('serial', ctypes.c_ulong),
+        ('send_event', ctypes.c_int),
+        ('display', ctypes.c_void_p),
+        ('window', ctypes.c_ulong),
+        ('atom', ctypes.c_ulong),
+        ('time', ctypes.c_ulong),
+        ('state', ctypes.c_int),
+    ]
+
+class _XEvent(ctypes.Union):
+    _fields_ = [
+        ('type', ctypes.c_int),
+        ('xproperty', _XPropertyEvent),
+        ('pad', ctypes.c_long * 24),
+    ]
 
 class _XImage(ctypes.Structure):
     _fields_ = [
@@ -565,11 +585,14 @@ def evdev_supervisor():
     _scan_evdev_devices(seen)
     nl = None
     try:
-        # NETLINK_KOBJECT_UEVENT (15): instant (<5ms) reconnect when a
-        # Bluetooth keyboard wakes up and recreates /dev/input/event*,
-        # eliminating the old 0-5s sleep blind spot.
+        # NETLINK_KOBJECT_UEVENT (15), group 2 (UDEV): fires AFTER udev
+        # finishes setting GROUP="deck" permissions on /dev/input/event*.
+        # Fall back to group 1 (KERNEL) if group 2 cannot be bound.
         nl = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, 15)
-        nl.bind((0, 1))
+        try:
+            nl.bind((0, 2))
+        except Exception:
+            nl.bind((0, 1))
     except Exception as e:
         log('evdev netlink unavailable, falling back to poll:', e)
         if nl is not None:
@@ -1286,6 +1309,10 @@ def _refight_switcher():
 def mru_thread():
     global _focus_stolen, _vol_drag, _steal_giveup
     last = None
+    last_sess = None
+    seen_self = False
+    skip_read = False
+    cur = None
     stolen_since = None
     hold_logged = False
     refight_done = False
@@ -1297,7 +1324,7 @@ def mru_thread():
     root_mru = 0
     focused_atom = 0
     xfd = -1
-    ev_buf = ctypes.create_string_buffer(192)
+    ev = _XEvent()
     lib = None
     try:
         lib = _xlib()
@@ -1317,18 +1344,31 @@ def mru_thread():
         dpy_mru = None
         xfd = -1
     while True:
-        cur = None
-        if dpy_mru and focused_atom:
-            try:
-                vals = _x11_get_cardinals_on(lib, dpy_mru, root_mru, focused_atom)
-                if vals is not None:
-                    cur = vals[0] if vals else None
-                else:
-                    raise RuntimeError('XGetWindowProperty failed')
-            except Exception:
+        sess = session
+        if sess is not last_sess:
+            last_sess = sess
+            seen_self = False
+            _focus_stolen = False
+            stolen_since = None
+            hold_logged = False
+            refight_done = False
+            skip_read = False
+        if not skip_read:
+            cur = None
+            if dpy_mru and focused_atom:
+                try:
+                    vals = _x11_get_cardinals_on(lib, dpy_mru, root_mru, focused_atom)
+                    if vals is not None:
+                        cur = vals[0] if vals else None
+                    else:
+                        raise RuntimeError('XGetWindowProperty failed')
+                except Exception:
+                    cur = focused_app()
+            else:
                 cur = focused_app()
-        else:
-            cur = focused_app()
+        skip_read = False
+        if sess is not None and cur == APPID:
+            seen_self = True
         # A fresh volume-panel opening starts a new touch
         # episode: allow one re-front again (see below).
         _vol_now = _volume_panel_active()
@@ -1340,16 +1380,13 @@ def mru_thread():
             if cur != APPID:
                 mru_push(cur)
             last = cur
-        # Focus-steal recovery: Steam re-fronts itself on every
-        # external volume change to show its OSD. Fighting that
-        # mid-drag (re-fronting every poll) strobes the screen,
-        # so while a volume drag is in progress we let Steam
-        # keep the front (stable picture, live audio, session
-        # alive underneath, blind keys ignored via _focus_stolen)
-        # and just cancel our stuck drag state. Once the steal
-        # persists without a drag, re-front the switcher so the
-        # session reappears instead of being orphaned.
-        if session is not None and cur is not None and cur != APPID:
+        # Focus-steal recovery: ignore the old app still being reported
+        # during the first 250ms of opening (before gamescope updates
+        # GAMESCOPE_FOCUSED_APP to APPID) so we never raise a false steal.
+        steal_eligible = sess is not None and cur is not None and cur != APPID and (
+            seen_self or (time.time() - getattr(sess, '_opened_at', 0.0) >= 0.25)
+        )
+        if steal_eligible:
             if not _focus_stolen:
                 log('focus stolen by', cur, 'while switcher open')
             _focus_stolen = True
@@ -1405,14 +1442,23 @@ def mru_thread():
                 wait_s = 0.25 if session is not None else 5.0
                 rlist, _, _ = select.select([xfd], [], [], wait_s)
                 if rlist:
+                    got_focus_ev = False
                     while lib.XPending(dpy_mru) > 0:
-                        lib.XNextEvent(dpy_mru, ev_buf)
+                        lib.XNextEvent(dpy_mru, ctypes.byref(ev))
+                        if ev.type == _PROPERTY_NOTIFY and ev.xproperty.atom == focused_atom:
+                            got_focus_ev = True
+                    if not got_focus_ev and session is None:
+                        skip_read = True
             except Exception:
                 time.sleep(0.25)
         else:
             time.sleep(0.25)
 
 # ---------------- Tk window ----------------
+try:
+    _xlib()  # must invoke XInitThreads() before tk.Tk() opens the first X11 Display
+except Exception as e:
+    log('early _xlib init failed:', e)
 import tkinter as tk
 import tkinter.font as tkfont
 
@@ -1721,20 +1767,14 @@ def fetch_icon_path(appid, win, class_candidates=(), pid=None):
     ICON_CACHE[key] = path
     return path
 
-_X11 = None
-
 def _x11():
-    global _X11
-    if _X11 is not None:
-        return _X11
     lib = _xlib()
     with _DPY_LOCK[':1']:
         dpy = _DPY[':1']
         if not dpy:
             dpy = _x11_open(lib, ':1')
             _DPY[':1'] = dpy
-    _X11 = (lib, dpy)
-    return _X11
+        return lib, dpy
 
 THUMB_TTL = int(os.environ.get('ALTTAB_THUMB_TTL', '300'))
 LAYOUT = os.environ.get('ALTTAB_LAYOUT', 'thumbs').lower()
@@ -1754,18 +1794,26 @@ def _ppm_all_black(path):
 
 # Bounded Tk-thread-only PhotoImage cache (icons and cached thumbs).
 # Never accessed from worker threads (Tk is single-threaded).
-_IMG_CACHE = {}
+# Keys exclude mtime so refreshed files overwrite their previous entry
+# in place instead of accumulating stale copies; mtime lives in the value.
+_IMG_CACHE = {}  # key -> (mtime, PhotoImage)
 _IMG_CACHE_MAX = 64
 
-def _img_cache_get(key):
-    img = _IMG_CACHE.pop(key, None)
-    if img is not None:
-        _IMG_CACHE[key] = img  # move to MRU end
+def _img_cache_get(key, mtime):
+    entry = _IMG_CACHE.get(key)
+    if entry is None:
+        return None
+    cached_mt, img = entry
+    if cached_mt != mtime:
+        _IMG_CACHE.pop(key, None)
+        return None
+    _IMG_CACHE.pop(key, None)
+    _IMG_CACHE[key] = entry  # move to MRU end
     return img
 
-def _img_cache_put(key, img):
+def _img_cache_put(key, mtime, img):
     _IMG_CACHE.pop(key, None)
-    _IMG_CACHE[key] = img
+    _IMG_CACHE[key] = (mtime, img)
     while len(_IMG_CACHE) > _IMG_CACHE_MAX:
         _IMG_CACHE.pop(next(iter(_IMG_CACHE)))
 
@@ -1805,8 +1853,8 @@ def capture_thumb(appid, win):
         if os.path.exists(cache_path):
             mt = os.path.getmtime(cache_path)
             if time.time() - mt < THUMB_TTL:
-                ck = (cache_path, mt)
-                cached_img = _img_cache_get(ck)
+                ck = (cache_path, 0)
+                cached_img = _img_cache_get(ck, mt)
                 if cached_img is not None:
                     log('thumb cache hit', appid)
                     return cached_img
@@ -1822,13 +1870,17 @@ def capture_thumb(appid, win):
                 else:
                     log('thumb cache hit', appid)
                     pimg = tk.PhotoImage(file=cache_path)
-                    _img_cache_put(ck, pimg)
+                    _img_cache_put(ck, mt, pimg)
                     return pimg
     except Exception:
         pass
     try:
-        lib, dpy = _x11()
+        lib = _xlib()
         with _DPY_LOCK[':1']:
+            dpy = _DPY[':1']
+            if not dpy:
+                dpy = _x11_open(lib, ':1')
+                _DPY[':1'] = dpy
             root_id = ctypes.c_ulong(); gx = ctypes.c_int(); gy = ctypes.c_int()
             gw = ctypes.c_uint(); gh = ctypes.c_uint(); gb = ctypes.c_uint(); gd = ctypes.c_uint()
             if lib.XGetGeometry(dpy, int(win), ctypes.byref(root_id), ctypes.byref(gx),
@@ -1876,7 +1928,7 @@ def capture_thumb(appid, win):
             f.write(buf)
         pimg = tk.PhotoImage(file=path)
         try:
-            _img_cache_put((path, os.path.getmtime(path)), pimg)
+            _img_cache_put((path, 0), os.path.getmtime(path), pimg)
         except Exception:
             pass
         return pimg
@@ -1949,8 +2001,9 @@ def capture_thumb_focused(appid, win):
 
 def load_icon_image(path, target=44):
     try:
-        ck = (path, os.path.getmtime(path), target)
-        cached = _img_cache_get(ck)
+        mt = os.path.getmtime(path)
+        ck = (path, target)
+        cached = _img_cache_get(ck, mt)
         if cached is not None:
             return cached
         img = tk.PhotoImage(file=path)
@@ -1958,7 +2011,7 @@ def load_icon_image(path, target=44):
         if m > target:
             f = (m + target - 1) // target
             img = img.subsample(f, f)
-        _img_cache_put(ck, img)
+        _img_cache_put(ck, mt, img)
         return img
     except Exception:
         return None
@@ -2644,40 +2697,47 @@ def _audio_store_boot():
 _overlay_q = queue.Queue()
 _overlay_worker_started = False
 _overlay_worker_lock = threading.Lock()
+_overlay_op_lock = threading.Lock()
 _overlay_ref_held = False
+_overlay_want = False
 
 def _overlay_do_suppress():
     global _suppress_active, _overlay_ref_held
-    if _overlay_ref_held:
-        return
-    if not _ensure_audio_store():
-        return
-    try:
-        r = _cdp_evaluate(
-            "(()=>{const s=window.__alttabAudioStore; if(!s||typeof s.SuppressVolumeOverlay!=='function')return 'no';"
-            "s.SuppressVolumeOverlay(); return 'rc='+s.m_nSuppressVolumeOverlayRefCount;})()",
-            'SharedJSContext', timeout=3)
-        if str(r).startswith('rc='):
-            _overlay_ref_held = True
-            _suppress_active = True
-            log('volume overlay suppressed:', r)
-    except Exception as e:
-        log('suppress volume overlay failed:', e)
+    with _overlay_op_lock:
+        if _overlay_ref_held:
+            if _overlay_want:
+                _suppress_active = True
+            return
+        if not _ensure_audio_store():
+            return
+        try:
+            r = _cdp_evaluate(
+                "(()=>{const s=window.__alttabAudioStore; if(!s||typeof s.SuppressVolumeOverlay!=='function')return 'no';"
+                "s.SuppressVolumeOverlay(); return 'rc='+s.m_nSuppressVolumeOverlayRefCount;})()",
+                'SharedJSContext', timeout=3)
+            if str(r).startswith('rc='):
+                _overlay_ref_held = True
+                if _overlay_want:
+                    _suppress_active = True
+                log('volume overlay suppressed:', r)
+        except Exception as e:
+            log('suppress volume overlay failed:', e)
 
 def _overlay_do_unsuppress():
     global _suppress_active, _overlay_ref_held
-    _suppress_active = False
-    if not _overlay_ref_held:
-        return
-    _overlay_ref_held = False
-    try:
-        r = _cdp_evaluate(
-            "(()=>{const s=window.__alttabAudioStore; if(!s||typeof s.UnSuppressVolumeOverlay!=='function')return 'no';"
-            "s.UnSuppressVolumeOverlay(); return 'rc='+s.m_nSuppressVolumeOverlayRefCount;})()",
-            'SharedJSContext', timeout=3)
-        log('volume overlay unsuppressed:', r)
-    except Exception as e:
-        log('unsuppress volume overlay failed:', e)
+    with _overlay_op_lock:
+        _suppress_active = False
+        if not _overlay_ref_held:
+            return
+        _overlay_ref_held = False
+        try:
+            r = _cdp_evaluate(
+                "(()=>{const s=window.__alttabAudioStore; if(!s||typeof s.UnSuppressVolumeOverlay!=='function')return 'no';"
+                "s.UnSuppressVolumeOverlay(); return 'rc='+s.m_nSuppressVolumeOverlayRefCount;})()",
+                'SharedJSContext', timeout=3)
+            log('volume overlay unsuppressed:', r)
+        except Exception as e:
+            log('unsuppress volume overlay failed:', e)
 
 def _overlay_worker():
     while True:
@@ -2699,11 +2759,14 @@ def _ensure_overlay_worker():
 def suppress_volume_overlay():
     """Queue Steam's volume-overlay suppression refcount increment on a
     dedicated FIFO worker so opening never blocks on CDP."""
+    global _overlay_want
+    _overlay_want = True
     _ensure_overlay_worker()
     _overlay_q.put('suppress')
 
 def unsuppress_volume_overlay(sync=False):
-    global _suppress_active
+    global _suppress_active, _overlay_want
+    _overlay_want = False
     _suppress_active = False
     if sync:
         _overlay_do_unsuppress()
@@ -2788,9 +2851,14 @@ def refresh_volume(force=False):
     now = time.time()
     if not force and volume_pct is not None and now - _vol_read_ts < 0.3:
         return volume_pct
+    started = time.time()
     pct, muted = read_volume()
+    if _vol_pending or _vol_drag or _vol_read_ts > started:
+        # User interacted with the slider while read_volume() was in
+        # flight; do not overwrite the newer local value.
+        return volume_pct
     if pct is not None:
-        _vol_read_ts = now
+        _vol_read_ts = time.time()
         volume_pct, volume_muted = pct, muted
         if pct > 0 and not muted:
             _vol_remembered = pct
@@ -5194,6 +5262,8 @@ def poll_events():
                 shift_devices.discard(devname)
                 alt_down = bool(alt_devices)
                 shift_down = bool(shift_devices)
+                if not alt_down:
+                    _pending_tap_at = None
                 continue
             # --- touch edge gestures for the Steam menus (CDP) ---
             if name in ('MENU_MAIN', 'MENU_QA', 'MENU_HOME'):
