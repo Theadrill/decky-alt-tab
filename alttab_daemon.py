@@ -1642,12 +1642,43 @@ def theme_icon_file(names):
                     return p
     return None
 
+def _get_gdk_pixbuf():
+    import gi
+    gi.require_version('GdkPixbuf', '2.0')
+    from gi.repository import GdkPixbuf
+    return GdkPixbuf
+
+def _pixbuf_to_ppm(pb, tmp_path, dst_path):
+    """Write a GdkPixbuf as raw P6 PPM atomically (fast Tk load, ~0.09ms)."""
+    GdkPixbuf = _get_gdk_pixbuf()
+    w, h = pb.get_width(), pb.get_height()
+    if pb.get_has_alpha() or pb.get_n_channels() != 3:
+        pb = pb.composite_color_simple(
+            w, h, GdkPixbuf.InterpType.BILINEAR, 255, 8, 0x1d2027, 0x1d2027)
+    px, rs = pb.get_pixels(), pb.get_rowstride()
+    row_bytes = w * 3
+    if rs == row_bytes:
+        body = px[:row_bytes * h]
+    else:
+        body = b''.join(px[y * rs:y * rs + row_bytes] for y in range(h))
+    with open(tmp_path, 'wb') as f:
+        f.write(b'P6\n%d %d\n255\n' % (w, h))
+        f.write(body)
+    os.replace(tmp_path, dst_path)
+
+def _warmup_pixbuf():
+    try:
+        _get_gdk_pixbuf()
+    except Exception as e:
+        log('pixbuf warmup failed:', e)
+
 def rasterize_to_png(src, dst):
     try:
-        import gi
-        gi.require_version('GdkPixbuf', '2.0')
-        from gi.repository import GdkPixbuf
-        pb = GdkPixbuf.Pixbuf.new_from_file(src)
+        GdkPixbuf = _get_gdk_pixbuf()
+        # Pre-scale large icons (e.g. 1024x1024 SteamGridDB icons) in C
+        # before trimming transparent borders so Python scans <=16k pixels
+        # instead of 1M+ (~350ms -> <5ms).
+        pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(src, 128, 128, True)
         # trim transparent borders so artwork fills the 44px box
         try:
             if pb.get_n_channels() >= 4 and pb.get_has_alpha():
@@ -1785,6 +1816,9 @@ _ART_EXTS = ('png', 'jpg', 'jpeg', 'webp')
 _BLACK_TS = {}  # (appid, win) -> last timestamp XGetImage returned all-black
 _thumb_q = queue.Queue()
 _thumbs_dirty = False
+_thumb_lock = threading.Lock()
+_thumb_worker_running = False
+_thumb_next = None  # latest (sess, jobs) waiting for the single-flight worker
 
 def _glob_steam_files(base_dir, stem):
     hits = []
@@ -1882,9 +1916,10 @@ def _load_photo_cached(path, check_black=False):
     _img_cache_put(ck, mt, pimg)
     return pimg, mt
 
-def _load_cached_thumb(appid, win):
-    """Return (PhotoImage_or_None, is_fresh) from disk/memory thumb cache."""
-    cache_path = os.path.join(ICON_DIR, 'thumb_%s_%s.ppm' % (appid, win))
+def _load_cached_thumb(appid, _win=None):
+    """Return (PhotoImage_or_None, is_fresh) from disk/memory thumb cache.
+    One file per app (thumb_<appid>.ppm), always overwritten in place."""
+    cache_path = os.path.join(ICON_DIR, 'thumb_%s.ppm' % appid)
     try:
         if not os.path.exists(cache_path):
             return None, False
@@ -1900,22 +1935,26 @@ def _load_cached_thumb(appid, win):
         return None, False
 
 def _load_steam_art_thumb(appid):
-    """Scale local Steam/SteamGridDB horizontal art once to THUMB_BOXW x THUMB_BOXH."""
+    """Scale local Steam/SteamGridDB horizontal art once to raw PPM
+    (art_<appid>.ppm, one file per app, fastest Tk decode)."""
     src = _find_steam_art(appid)
     if not src:
         return None
-    dst = os.path.join(ICON_DIR, 'art_%s.png' % appid)
+    dst = os.path.join(ICON_DIR, 'art_%s.ppm' % appid)
     tmp = dst + '.tmp'
     try:
         if os.path.exists(dst) and os.path.getmtime(dst) >= os.path.getmtime(src):
-            pimg, _mt = _load_photo_cached(dst)
-            return pimg
-        import gi
-        gi.require_version('GdkPixbuf', '2.0')
-        from gi.repository import GdkPixbuf
+            try:
+                pimg, _mt = _load_photo_cached(dst)
+                return pimg
+            except Exception:
+                try:
+                    os.remove(dst)
+                except Exception:
+                    pass
+        GdkPixbuf = _get_gdk_pixbuf()
         pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(src, THUMB_BOXW, THUMB_BOXH, True)
-        pb.savev(tmp, 'png', [], [])
-        os.replace(tmp, dst)
+        _pixbuf_to_ppm(pb, tmp, dst)
         pimg, _mt = _load_photo_cached(dst)
         return pimg
     except Exception as e:
@@ -1929,7 +1968,7 @@ def _load_steam_art_thumb(appid):
 def _capture_thumb_to_disk(appid, win):
     """Worker-thread-safe XGetImage -> scaled PPM atomic write.
     Returns written path on success, or None (black/unavailable)."""
-    path = os.path.join(ICON_DIR, 'thumb_%s_%s.ppm' % (appid, win))
+    path = os.path.join(ICON_DIR, 'thumb_%s.ppm' % appid)
     tmp = path + '.tmp'
     try:
         lib = _xlib()
@@ -1992,14 +2031,33 @@ def _capture_thumb_to_disk(appid, win):
             pass
         return None
 
-def _thumb_refresh_worker(sess, jobs):
-    """Refresh stale/missing composited app thumbnails off the Tk thread."""
-    for appid, win in jobs:
-        if session is not sess:
+def _start_thumb_refresh(sess, jobs):
+    """Single-flight launcher: coalesces rapid opens to the latest session."""
+    global _thumb_worker_running, _thumb_next
+    with _thumb_lock:
+        _thumb_next = (sess, jobs)
+        if _thumb_worker_running:
             return
-        path = _capture_thumb_to_disk(appid, win)
-        if path and session is sess:
-            _thumb_q.put((sess, appid, path))
+        _thumb_worker_running = True
+    threading.Thread(target=_thumb_refresh_worker, daemon=True).start()
+
+def _thumb_refresh_worker():
+    """Refresh stale/missing composited app thumbnails off the Tk thread."""
+    global _thumb_worker_running, _thumb_next
+    while True:
+        with _thumb_lock:
+            nxt = _thumb_next
+            _thumb_next = None
+            if not nxt:
+                _thumb_worker_running = False
+                return
+        sess, jobs = nxt
+        for appid, win in jobs:
+            if session is not sess:
+                break
+            path = _capture_thumb_to_disk(appid, win)
+            if path and session is sess:
+                _thumb_q.put((sess, appid, path))
 
 def _drain_thumbs():
     """Main-thread: load refreshed PPM thumbnails into the active session."""
@@ -2050,10 +2108,11 @@ def focusable_apps():
 # ---------------- session state ----------------
 class Session:
     def __init__(self, sticky, via_touch=False):
-        global volume_open, _vol_drag, _vol_pending, bt_open, _footer_pressed, _bt_scroll, _press_info, _vol_popup_group, _vol_scroll, _vol_drag_app, wifi_open, _wifi_scroll, cal_open, _footer_refresh_pending
+        global volume_open, _vol_drag, _vol_pending, bt_open, _footer_pressed, _bt_scroll, _press_info, _vol_popup_group, _vol_scroll, _vol_drag_app, wifi_open, _wifi_scroll, cal_open, _footer_refresh_pending, _thumbs_dirty
         volume_open = False
         _vol_drag = False
         _vol_pending = False
+        _thumbs_dirty = False
         bt_open = False
         _footer_pressed = None
         _bt_scroll = 0
@@ -2126,8 +2185,7 @@ class Session:
         set_baselayer([APPID] + self.saved)
         self._opened_at = time.time()
         if stale_jobs:
-            threading.Thread(target=_thumb_refresh_worker, args=(self, stale_jobs),
-                             daemon=True).start()
+            _start_thumb_refresh(self, stale_jobs)
         if FOOTER:
             # First paint used cached footer states; refresh them for
             # real on the next poll tick, with the UI already visible.
@@ -4652,10 +4710,11 @@ def _direct_commit_prev(dt_ms):
     log('commit ->', prev)
 
 def end_session(commit):
-    global session, volume_open, _vol_drag, bt_open, _footer_pressed, _press_info, _vol_popup_group, _vol_scroll, _vol_drag_app, wifi_open, _wifi_scroll, cal_open, _sw_x_pending
+    global session, volume_open, _vol_drag, bt_open, _footer_pressed, _press_info, _vol_popup_group, _vol_scroll, _vol_drag_app, wifi_open, _wifi_scroll, cal_open, _sw_x_pending, _thumbs_dirty
     if session is None:
         return
     _sw_x_pending = None
+    _thumbs_dirty = False
     volume_open = False
     _vol_drag = False
     bt_open = False
@@ -5495,6 +5554,7 @@ def poll_events():
         _steal_giveup = False
         _focus_stolen = False
         _sw_x_pending = None
+        _thumbs_dirty = False
         volume_open = False
         _vol_drag = False
         _vol_drag_app = None
@@ -5630,6 +5690,7 @@ threading.Thread(target=mru_thread, daemon=True).start()
 # pay for it.
 threading.Thread(target=_audio_store_boot, daemon=True).start()
 threading.Thread(target=_prime_net_store, daemon=True).start()
+threading.Thread(target=_warmup_pixbuf, daemon=True).start()
 fetch_theme_palette()  # warm _PALETTE_CACHE in background before first open
 mru_push(focused_app())
 log('daemon ready. FOCUSABLE_APPS =', focusable_apps())
