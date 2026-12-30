@@ -12,12 +12,12 @@ Environment: SteamOS (Game Mode / gamescope 3.17.2), Decky Loader v4.0.0, Steam 
 
 | # | Question | Decision |
 |---|---|---|
-| 1 | Visual layout | **Keep current layout** (thumb cards / list, bottom info bar, flyout panels). Adds real translucency/blur and native Steam/CSS Loader theming. |
+| 1 | Visual layout | **Keep current layout** with **high visual fidelity to v0.2.5** (`docs/screenshots/switcher-thumbs.png` & `switcher-list.png`): dark slate panel (`rgba(35, 38, 47, 0.94)`, `3px solid #4a5064`), centered bold `22px` title + mode hint, up to 5 columns of `204×172` thumb cards (`184×116` thumb box, `#1d2027` / `#2c3140` selected with `3px solid #6ea8ff`, bottom `22px` icon + `16px` name), `800px` wide / `52px` row list layout (`#3b4a73` selected row with `▸`, `40px` icon, `22px` name), round red two-tap close button (`×` → `✓`). Only the opaque `#101216` screen background becomes translucent + blurred (`rgba(10, 14, 22, 0.45)` + `backdrop-filter: blur(12px)`). |
 | 2 | Gamepad navigation | Deferred to **Phase 3** (low risk; does not block core). |
 | 3 | Tkinter fallback | **Drop completely.** Maintain a single implementation only. Legacy Tk code remains accessible in git history (`v0.2.5`). |
 | 4 | Branch & repo workflow | Push **`overlay`** to `origin`; keep `main` untouched. Keep Phase 1 spike scripts **local only** (never commit them). Write project docs in **English** to reduce token overhead while keeping full technical depth. |
 | 5 | Dev version & deploy | Bump `package.json` to **`0.3.0-dev`** on `overlay`. Dev installs copy to `/home/deck/homebrew/plugins/decky-alt-tab` and restart `plugin_loader` via `sudo`. |
-| 6 | Legacy cleanup & code style | Delete legacy Tk file (`alttab_daemon.py`) right at the start of Phase 2 on `overlay`; use `git show main:alttab_daemon.py` (`v0.2.5`) as reference instead of keeping dead files side by side. Keep the codebase modular with clear separation of responsibilities, shared helpers, and strict simplicity — **NO over-engineering** (no unnecessary abstraction layers, DI containers, factories, or ceremony). |
+| 6 | Legacy cleanup & code style | Delete legacy Tk file (`alttab_daemon.py`) right at the start of Phase 2 on `overlay`; use `git show main:alttab_daemon.py` (`v0.2.5`) as reference instead of keeping dead files side by side. Keep the codebase modular with clear separation of responsibilities, shared helpers, and strict simplicity — use **concrete classes** where state + lifecycle belong together (`SessionController`, `MruTracker`, `ThumbRefresher`, `InputMonitor`, `DaemonBridge`) and plain module functions for stateless utilities (`x11`, icon/art encoding). **NO over-engineering** (no abstract hierarchies, DI containers, factories, or ceremony). |
 
 Consequence of decision 3: **no automatic fallback**. If the Overlay API becomes unavailable after a Steam update, the plugin disables the switcher and shows a clear notice in settings instead of trying a second UI path. Feature detection (Section 6) and cleanup/failsafes (Section 7) are therefore mandatory.
 
@@ -97,12 +97,12 @@ flowchart LR
         BT["bluetoothctl"]
     end
     FE <-->|"decky.emit / callable"| BR
-    BR <-->|"JSON lines (Unix socket)"| Daemon
+    BR <-->|"JSON lines (stdin/stdout)"| Daemon
     IN -->|"open/nav/confirm"| BR
     SW --> GS["Gamescope"]
 ```
 
-This matches the pattern used by Floater (`main.py` ↔ lightweight native helper over line-delimited JSON).
+This matches the pattern used by Floater (`main.py` ↔ lightweight helper over stdin/stdout line-delimited JSON, avoiding stale socket files and bind races).
 
 ### 4.1 Bridge Protocol (Draft)
 
@@ -125,26 +125,26 @@ Rule: **evdev remains the single source of truth** for keyboard triggers/nav (`A
 
 ### 4.2 Modular Layout & Engineering Principles
 
-- **One clear responsibility per module**, small readable functions, and plain data structures (`dict` / simple TypeScript interfaces).
+- **Concrete classes for state + lifecycle** (`SessionController`, `MruTracker`, `ThumbRefresher`, `InputMonitor`, `DaemonBridge`) and **plain module functions for stateless helpers** (`x11`, icon/art encoding).
 - **No over-engineering:** avoid abstract base classes, service locators, factories, heavy state libraries (e.g., Redux), or multi-layer DTO wrappers.
 - **No legacy side by side:** delete `alttab_daemon.py` on `overlay` at the start of Phase 2; reference `main` via `git show main:alttab_daemon.py` when porting logic.
 - **Reuse shared helpers:** single Steam API facade, shared i18n, themes, and icon/thumbnail helpers.
 
 Target structure:
 - `daemon/` (headless system `/usr/bin/python3` package, replacing the 5,737-line monolith):
-  - `daemon/x11.py` — `libX11` ctypes, Gamescope atoms, MRU watcher, `set_baselayer`, `XGetImage`.
-  - `daemon/input_evdev.py` — keyboard (`Alt+Tab`, `Super`, nav keys), mouse middle-hold, touchscreen gestures, netlink hot-plug.
-  - `daemon/media.py` — icon resolution & JPEG q80 thumbnail cache + async refresh worker.
-  - `daemon/session.py` — switcher session state machine (120 ms tolerance, quick-tap, sticky mode, commit/cancel).
+  - `daemon/x11.py` — `libX11` ctypes, Gamescope atoms, `MruTracker`, `set_baselayer`, `capture_window_rgb`.
+  - `daemon/input_evdev.py` — `InputMonitor`: keyboard (`Alt+Tab`, `Super`, nav keys), mouse middle-hold, touchscreen gestures, netlink hot-plug.
+  - `daemon/media.py` — icon resolution (PNG alpha data URIs) & JPEG q80 thumbnail cache + `ThumbRefresher`.
+  - `daemon/session.py` — `SessionController` state machine (120 ms tolerance, quick-tap, sticky mode, commit/cancel, `force_close` Esc guard).
   - `daemon/bluetooth.py` — thin `bluetoothctl` wrapper (added in Phase 3).
-  - `daemon/server.py` — flock single-instance, parent-pid watch, Unix socket JSON-lines server.
-- `main.py` — thin Decky backend (~150–200 lines): settings persistence, daemon spawn/watchdog, Unix socket bridge (`decky.emit` / `callable`), touch installer launcher, last-resort CDP cleanup failsafe.
+  - `daemon/server.py` + `daemon/__main__.py` — flock single-instance, parent-pid watch, stdin/stdout JSON-lines loop.
+- `main.py` — thin Decky backend (`DaemonBridge` + `Plugin`): settings persistence, daemon spawn/watchdog, live stdin/stdout bridge (`decky.emit` / `callable`), touch installer launcher, last-resort CDP cleanup failsafe.
 - `src/` (React/TypeScript frontend):
   - `src/types.ts` — shared IPC & UI data types.
   - `src/i18n.ts` — EN/PT strings & locale helper.
   - `src/steam/overlay.ts` — thin facade for `CompositionStateStore`, `SetCatchAllGamepadInput`, idempotent cleanup, feature detection, and `SteamClient.*` / `MenuStore` calls.
   - `src/hooks/useOverlaySession.ts` — subscribes to backend events, owns open/close/selection state and failsafe timer.
-  - `src/components/SwitcherOverlay.tsx` — overlay backdrop + viewport-relative `thumbs`/`list` switcher + two-tap close X.
+  - `src/components/SwitcherOverlay.tsx` — overlay backdrop + v0.2.5-faithful viewport-relative `thumbs`/`list` switcher + two-tap close X.
   - `src/components/SettingsPanel.tsx` — Decky QAM settings panel (live updates, no daemon restarts).
   - *(Phase 3)* `src/components/FooterBar.tsx`, `VolumePanel.tsx`, `WifiPanel.tsx`, `BluetoothPanel.tsx`, `CalendarPanel.tsx`, `src/themes.ts`.
   - `src/index.tsx` — minimal plugin entry registering settings, global overlay component, and `onDismount` cleanup.
@@ -234,24 +234,24 @@ Legend: ☐ pending · ☑ done. Each phase ends with focused commit(s) on `over
 - ☑ 1.5 **Commit:** `docs: record Phase 1 overlay spike results`.
 
 ### Phase 2 — Core Switcher in Overlay
-Goal: `Alt+Tab` / `Super` / touch gesture opens Overlay; shows real apps with icon + thumbnail; navigate, switch, close app (two-tap X), cancel. **No footer yet.**
+Goal: `Alt+Tab` / `Super` / touch gesture opens Overlay; shows real apps with icon + thumbnail; navigate, switch, close app (two-tap X), cancel. **No footer yet.** *(Phase 2 commits stay local until user requests push.)*
 
 Daemon & bridge
 - ☐ 2.0 Delete legacy `alttab_daemon.py` on `overlay` (Decision 6; reference `git show main:alttab_daemon.py` when porting).
 - ☐ 2.1 Create modular headless `daemon/` package (no Tk, no `STEAM_GAME=777001`, no `REFRONT`, no OSD suppression):
-  - `daemon/x11.py` (Gamescope atoms, MRU, `set_baselayer`, `XGetImage`)
-  - `daemon/input_evdev.py` (keyboard, middle-hold mouse, touch gestures, netlink hot-plug)
-  - `daemon/media.py` (icons + JPEG q80 thumbnail cache + async refresh worker)
-  - `daemon/session.py` (`Session` state machine: 120 ms tolerance, quick-tap, sticky, commit/cancel)
-  - `daemon/server.py` (flock, parent-pid watch, Unix socket JSON-lines server)
-- ☐ 2.2 Define line-delimited JSON protocol (Section 4.1) over Unix socket in `DECKY_PLUGIN_RUNTIME_DIR`.
-- ☐ 2.3 Slim `main.py` into thin bridge: Unix socket server, `decky.emit` / `callable` forwarding, reconnect, watchdog, persisted settings (no env-var restarts), last-resort CDP `force_close` cleanup.
-- ☐ 2.4 Deliver icons/thumbnails as small JPEG q80 base64 data URIs (cached per appid; incremental `thumb` events).
+  - `daemon/x11.py` (Gamescope atoms, `MruTracker`, `set_baselayer`, `capture_window_rgb`)
+  - `daemon/input_evdev.py` (`InputMonitor`: keyboard, middle-hold mouse, touch gestures, netlink hot-plug)
+  - `daemon/media.py` (icons + JPEG q80 thumbnail cache + `ThumbRefresher`)
+  - `daemon/session.py` (`SessionController`: 120 ms tolerance, quick-tap, sticky, commit/cancel, `force_close` Esc guard)
+  - `daemon/server.py` + `daemon/__main__.py` (flock, parent-pid watch, stdin/stdout JSON-lines server)
+- ☐ 2.2 Define line-delimited JSON protocol (Section 4.1) over stdin/stdout (Floater pattern).
+- ☐ 2.3 Slim `main.py` into thin bridge (`DaemonBridge` + `Plugin`): async subprocess stdio bridge, `decky.emit` / `callable` forwarding, watchdog, persisted settings (live updates, no env-var restarts), last-resort CDP `force_close` cleanup.
+- ☐ 2.4 Deliver icons as PNG data URIs (alpha preserved) and thumbnails as JPEG q80 base64 data URIs (cached per appid; incremental `thumb` events).
 
 Frontend
 - ☐ 2.5 `src/types.ts`, `src/i18n.ts`, and `src/steam/overlay.ts` (thin facade: paired add/remove for state `2`, mandatory `FocusNavController.SetCatchAllGamepadInput` isolation passing `STEAM_GUIDE (27)` / `STEAM_QUICK_MENU (28)` through after closing, idempotent cleanup, feature detection, `SteamClient.*` / `MenuStore` helpers).
 - ☐ 2.6 `src/hooks/useOverlaySession.ts` + overlay root registered via `routerHook.addGlobalComponent` in minimal `src/index.tsx` (mount-on-open per S5).
-- ☐ 2.7 `src/components/SwitcherOverlay.tsx`: `thumbs` and `list` layouts, selection state, mode hint (alt/sticky/touch), empty state — matching current layout with CSS `backdrop-filter: blur(12px)` and strict viewport-relative sizing (`max-height` fitting `1280×800` and `1280×720` with footer space reserved).
+- ☐ 2.7 `src/components/SwitcherOverlay.tsx`: `thumbs` and `list` layouts, selection state, mode hint (alt/sticky/touch), empty state — **faithful to v0.2.5 visual layout** (`switcher-thumbs.png` / `switcher-list.png`) with translucent CSS `backdrop-filter: blur(12px)` backdrop and strict viewport-relative sizing (`max-height` fitting `1280×800` and `1280×720` with footer space reserved).
 - ☐ 2.8 Extract `src/components/SettingsPanel.tsx` from `src/index.tsx` (live updates, feature-missing warning if Overlay API unavailable).
 - ☐ 2.9 Interaction: touch/mouse/wheel, scroll, two-tap close (`X` → ✓), backdrop tap cancels.
 - ☐ 2.10 Steam actions: direct `SetRunningApp` on commit, `TerminateApp` on close, cleanup in `onDismount`.
