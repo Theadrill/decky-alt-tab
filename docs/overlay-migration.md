@@ -17,6 +17,7 @@ Environment: SteamOS (Game Mode / gamescope 3.17.2), Decky Loader v4.0.0, Steam 
 | 3 | Tkinter fallback | **Drop completely.** Maintain a single implementation only. Legacy Tk code remains accessible in git history (`v0.2.5`). |
 | 4 | Branch & repo workflow | Push **`overlay`** to `origin`; keep `main` untouched. Keep Phase 1 spike scripts **local only** (never commit them). Write project docs in **English** to reduce token overhead while keeping full technical depth. |
 | 5 | Dev version & deploy | Bump `package.json` to **`0.3.0-dev`** on `overlay`. Dev installs copy to `/home/deck/homebrew/plugins/decky-alt-tab` and restart `plugin_loader` via `sudo`. |
+| 6 | Legacy cleanup & code style | Delete legacy Tk file (`alttab_daemon.py`) right at the start of Phase 2 on `overlay`; use `git show main:alttab_daemon.py` (`v0.2.5`) as reference instead of keeping dead files side by side. Keep the codebase modular with clear separation of responsibilities, shared helpers, and strict simplicity — **NO over-engineering** (no unnecessary abstraction layers, DI containers, factories, or ceremony). |
 
 Consequence of decision 3: **no automatic fallback**. If the Overlay API becomes unavailable after a Steam update, the plugin disables the switcher and shows a clear notice in settings instead of trying a second UI path. Feature detection (Section 6) and cleanup/failsafes (Section 7) are therefore mandatory.
 
@@ -122,6 +123,32 @@ Frontend → daemon (via `callable` → Unix socket):
 
 Rule: **evdev remains the single source of truth** for keyboard triggers/nav (`Alt`, `Tab`, `Shift`, `Super`, `Esc`, `Enter`, arrows). The DOM handles touch, mouse, wheel, and (Phase 3) gamepad.
 
+### 4.2 Modular Layout & Engineering Principles
+
+- **One clear responsibility per module**, small readable functions, and plain data structures (`dict` / simple TypeScript interfaces).
+- **No over-engineering:** avoid abstract base classes, service locators, factories, heavy state libraries (e.g., Redux), or multi-layer DTO wrappers.
+- **No legacy side by side:** delete `alttab_daemon.py` on `overlay` at the start of Phase 2; reference `main` via `git show main:alttab_daemon.py` when porting logic.
+- **Reuse shared helpers:** single Steam API facade, shared i18n, themes, and icon/thumbnail helpers.
+
+Target structure:
+- `daemon/` (headless system `/usr/bin/python3` package, replacing the 5,737-line monolith):
+  - `daemon/x11.py` — `libX11` ctypes, Gamescope atoms, MRU watcher, `set_baselayer`, `XGetImage`.
+  - `daemon/input_evdev.py` — keyboard (`Alt+Tab`, `Super`, nav keys), mouse middle-hold, touchscreen gestures, netlink hot-plug.
+  - `daemon/media.py` — icon resolution & JPEG q80 thumbnail cache + async refresh worker.
+  - `daemon/session.py` — switcher session state machine (120 ms tolerance, quick-tap, sticky mode, commit/cancel).
+  - `daemon/bluetooth.py` — thin `bluetoothctl` wrapper (added in Phase 3).
+  - `daemon/server.py` — flock single-instance, parent-pid watch, Unix socket JSON-lines server.
+- `main.py` — thin Decky backend (~150–200 lines): settings persistence, daemon spawn/watchdog, Unix socket bridge (`decky.emit` / `callable`), touch installer launcher, last-resort CDP cleanup failsafe.
+- `src/` (React/TypeScript frontend):
+  - `src/types.ts` — shared IPC & UI data types.
+  - `src/i18n.ts` — EN/PT strings & locale helper.
+  - `src/steam/overlay.ts` — thin facade for `CompositionStateStore`, `SetCatchAllGamepadInput`, idempotent cleanup, feature detection, and `SteamClient.*` / `MenuStore` calls.
+  - `src/hooks/useOverlaySession.ts` — subscribes to backend events, owns open/close/selection state and failsafe timer.
+  - `src/components/SwitcherOverlay.tsx` — overlay backdrop + viewport-relative `thumbs`/`list` switcher + two-tap close X.
+  - `src/components/SettingsPanel.tsx` — Decky QAM settings panel (live updates, no daemon restarts).
+  - *(Phase 3)* `src/components/FooterBar.tsx`, `VolumePanel.tsx`, `WifiPanel.tsx`, `BluetoothPanel.tsx`, `CalendarPanel.tsx`, `src/themes.ts`.
+  - `src/index.tsx` — minimal plugin entry registering settings, global overlay component, and `onDismount` cleanup.
+
 ## 5. Trade-offs
 
 **Gains**
@@ -210,16 +237,22 @@ Legend: ☐ pending · ☑ done. Each phase ends with focused commit(s) on `over
 Goal: `Alt+Tab` / `Super` / touch gesture opens Overlay; shows real apps with icon + thumbnail; navigate, switch, close app (two-tap X), cancel. **No footer yet.**
 
 Daemon & bridge
-- ☐ 2.1 Create headless `alttab_core.py` (no Tk): X11, evdev, touch gestures, MRU, `app_info`, icons, thumbnails, `Session` state machine, commit/cancel/quick-tap. No `STEAM_GAME=777001`, no `REFRONT`, no OSD suppression.
+- ☐ 2.0 Delete legacy `alttab_daemon.py` on `overlay` (Decision 6; reference `git show main:alttab_daemon.py` when porting).
+- ☐ 2.1 Create modular headless `daemon/` package (no Tk, no `STEAM_GAME=777001`, no `REFRONT`, no OSD suppression):
+  - `daemon/x11.py` (Gamescope atoms, MRU, `set_baselayer`, `XGetImage`)
+  - `daemon/input_evdev.py` (keyboard, middle-hold mouse, touch gestures, netlink hot-plug)
+  - `daemon/media.py` (icons + JPEG q80 thumbnail cache + async refresh worker)
+  - `daemon/session.py` (`Session` state machine: 120 ms tolerance, quick-tap, sticky, commit/cancel)
+  - `daemon/server.py` (flock, parent-pid watch, Unix socket JSON-lines server)
 - ☐ 2.2 Define line-delimited JSON protocol (Section 4.1) over Unix socket in `DECKY_PLUGIN_RUNTIME_DIR`.
-- ☐ 2.3 Expand `main.py`: Unix socket server, `decky.emit` / `callable` forwarding, reconnect, watchdog, persisted settings (no env-var restarts), `force_close` handling.
+- ☐ 2.3 Slim `main.py` into thin bridge: Unix socket server, `decky.emit` / `callable` forwarding, reconnect, watchdog, persisted settings (no env-var restarts), last-resort CDP `force_close` cleanup.
 - ☐ 2.4 Deliver icons/thumbnails as small JPEG q80 base64 data URIs (cached per appid; incremental `thumb` events).
-- ☐ 2.5 Strip from core: Tk window, fake app, `set_baselayer([APPID]+...)`, anti-steal loop in `mru_thread`, `REFRONT`, OSD suppression. Keep `set_baselayer` for committing switches.
 
 Frontend
-- ☐ 2.6 `useOverlayComposition` hook (paired add/remove for state `2`, mandatory `FocusNavController.SetCatchAllGamepadInput` isolation passing `STEAM_GUIDE (27)` / `STEAM_QUICK_MENU (28)` through after closing, idempotent cleanup, feature detection).
-- ☐ 2.7 Overlay root registered via `routerHook.addGlobalComponent` (mount-on-open per S5).
-- ☐ 2.8 UI: `thumbs` and `list` layouts, selection state, mode hint (alt/sticky/touch), empty state — matching current layout with CSS `backdrop-filter: blur(12px)` and strict viewport-relative sizing (`max-height` fitting `1280×800` and `1280×720` with footer space reserved).
+- ☐ 2.5 `src/types.ts`, `src/i18n.ts`, and `src/steam/overlay.ts` (thin facade: paired add/remove for state `2`, mandatory `FocusNavController.SetCatchAllGamepadInput` isolation passing `STEAM_GUIDE (27)` / `STEAM_QUICK_MENU (28)` through after closing, idempotent cleanup, feature detection, `SteamClient.*` / `MenuStore` helpers).
+- ☐ 2.6 `src/hooks/useOverlaySession.ts` + overlay root registered via `routerHook.addGlobalComponent` in minimal `src/index.tsx` (mount-on-open per S5).
+- ☐ 2.7 `src/components/SwitcherOverlay.tsx`: `thumbs` and `list` layouts, selection state, mode hint (alt/sticky/touch), empty state — matching current layout with CSS `backdrop-filter: blur(12px)` and strict viewport-relative sizing (`max-height` fitting `1280×800` and `1280×720` with footer space reserved).
+- ☐ 2.8 Extract `src/components/SettingsPanel.tsx` from `src/index.tsx` (live updates, feature-missing warning if Overlay API unavailable).
 - ☐ 2.9 Interaction: touch/mouse/wheel, scroll, two-tap close (`X` → ✓), backdrop tap cancels.
 - ☐ 2.10 Steam actions: direct `SetRunningApp` on commit, `TerminateApp` on close, cleanup in `onDismount`.
 - ☐ 2.11 All 6 mandatory failsafes (Section 7, including `catchAllHandle.Unregister()`) implemented and tested.
@@ -229,18 +262,18 @@ Validation
 - ☐ 2.13 Focused commits per block (daemon, bridge, frontend, failsafes).
 
 ### Phase 3 — Full Parity
-- ☐ 3.1 Footer: clock (`Date`/`Intl`, PT/EN) + battery (`RegisterForBatteryStateChanges`).
-- ☐ 3.2 Calendar flyout in React.
-- ☐ 3.3 Master + per-app volume via `SteamClient.System.Audio` push events.
-- ☐ 3.4 Wi-Fi via `SteamClient.System.Network` (toggle radio, connect/disconnect, open Settings → Internet).
-- ☐ 3.5 Bluetooth: Python backend (`bluetoothctl`) + React panel.
+- ☐ 3.1 `src/components/FooterBar.tsx`: clock (`Date`/`Intl`, PT/EN) + battery (`RegisterForBatteryStateChanges`).
+- ☐ 3.2 `src/components/CalendarPanel.tsx`: calendar flyout in React.
+- ☐ 3.3 `src/components/VolumePanel.tsx`: master + per-app volume via `SteamClient.System.Audio` push events.
+- ☐ 3.4 `src/components/WifiPanel.tsx`: Wi-Fi via `SteamClient.System.Network` (toggle radio, connect/disconnect, open Settings → Internet).
+- ☐ 3.5 `daemon/bluetooth.py` (`bluetoothctl`) + `src/components/BluetoothPanel.tsx`.
 - ☐ 3.6 Side `STEAM` / `OPTIONS` buttons (close switcher, call `MenuStore`).
-- ☐ 3.7 Built-in color themes (Midnight/Green/Purple/Amber/High contrast) as CSS classes; `Steam` inherits CSS Loader; override toggle.
-- ☐ 3.8 PT/EN localization fully in frontend (drop `ALTTAB_LANG`).
+- ☐ 3.7 `src/themes.ts`: built-in color themes (Midnight/Green/Purple/Amber/High contrast) as CSS classes; `Steam` inherits CSS Loader; override toggle.
+- ☐ 3.8 PT/EN localization fully in `src/i18n.ts` (drop `ALTTAB_LANG`).
 - ☐ 3.9 **Live settings** (no daemon restart): layout, thumb TTL, gesture, zones, menu swipes, footer, theme.
 - ☐ 3.10 **Full-UI gamepad navigation** (D-pad/stick/A/B/X/Y across the *entire* Switcher UI: app cards/list, close X, footer bar, all flyout panels, sliders, and side STEAM/OPTIONS buttons) over `SetCatchAllGamepadInput` (Decision 2 & S7 finding).
 - ☐ 3.11 Touch haptics via `SteamClient.Input.TriggerSimpleHapticEvent`.
-- ☐ 3.12 **Delete `alttab_daemon.py` (Tk)** and dead code (Decision 3). Update `main.py`, `package.json`, `README.md`.
+- ☐ 3.12 Audit for dead code & unused deps; update `package.json` and `README.md`.
 - ☐ 3.13 Focused commits per feature.
 
 ### Phase 4 — Polish & Comparison
