@@ -52,10 +52,10 @@ export function readBattery(): BatteryInfo {
 }
 
 export function subscribeBattery(cb: (info: BatteryInfo) => void): () => void {
-  const reg = g().SteamClient?.System?.RegisterForBatteryStateChanges;
-  if (typeof reg !== "function") return () => {};
+  const sys = g().SteamClient?.System;
+  if (typeof sys?.RegisterForBatteryStateChanges !== "function") return () => {};
   try {
-    const h = reg((state) => cb(normalizeBattery(state)));
+    const h = sys.RegisterForBatteryStateChanges((state) => cb(normalizeBattery(state)));
     return () => unreg(h);
   } catch {
     return () => {};
@@ -174,15 +174,17 @@ export function subscribeSteamAudio(onChange: () => void): () => void {
   const audio = g().SteamClient?.System?.Audio;
   if (!audio) return () => {};
   const handles: Array<UnregisterableHandle | void> = [];
-  for (const reg of [
-    audio.RegisterForDeviceVolumeChanged,
-    audio.RegisterForAppVolumeChanged,
-    audio.RegisterForAppAdded,
-    audio.RegisterForAppRemoved,
-  ]) {
-    if (typeof reg === "function") {
+  const methods = [
+    "RegisterForDeviceVolumeChanged",
+    "RegisterForAppVolumeChanged",
+    "RegisterForAppAdded",
+    "RegisterForAppRemoved",
+  ] as const;
+  for (const name of methods) {
+    const fn = audio[name];
+    if (typeof fn === "function") {
       try {
-        handles.push(reg(onChange));
+        handles.push(fn.call(audio, onChange));
       } catch {
         // ignore
       }
@@ -230,10 +232,10 @@ export function readWifiState(): WifiState {
 }
 
 export function subscribeWifi(onChange: () => void): () => void {
-  const reg = g().SteamClient?.System?.Network?.RegisterForDeviceChanges;
-  if (typeof reg !== "function") return () => {};
+  const net = g().SteamClient?.System?.Network;
+  if (typeof net?.RegisterForDeviceChanges !== "function") return () => {};
   try {
-    const h = reg(() => onChange());
+    const h = net.RegisterForDeviceChanges(() => onChange());
     return () => unreg(h);
   } catch {
     return () => {};

@@ -291,9 +291,9 @@ export function useOverlaySession(): OverlaySessionControls {
     const target = cur.apps[index];
     setArmedCloseIdx(null);
     const sameAppCount = cur.apps.filter((a) => a.appid === target.appid).length;
-    const closedSingle =
-      sameAppCount > 1 && target.win ? closeGameWindow(target.appid, target.win) : false;
-    if (!closedSingle) {
+    if (sameAppCount > 1 && target.win) {
+      if (!closeGameWindow(target.appid, target.win)) return;
+    } else {
       terminateApp(target.appid);
     }
     void overlayCloseApp(target.appid, target.win || "").catch(() => {});

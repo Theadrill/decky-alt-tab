@@ -179,9 +179,9 @@ export function closeGameWindow(appid: string, win: string | null): boolean {
     return false;
   }
   try {
-    const fn = steamGlobals().SteamClient?.System?.UI?.CloseGameWindow;
-    if (typeof fn !== "function") return false;
-    fn(numApp, numWin);
+    const ui = steamGlobals().SteamClient?.System?.UI;
+    if (typeof ui?.CloseGameWindow !== "function") return false;
+    ui.CloseGameWindow(numApp, numWin);
     return true;
   } catch {
     return false;
