@@ -56,6 +56,7 @@ function VolumeTrack({
         position: "relative",
         flex: "1 1 auto",
         height: "36px",
+        margin: "0 6px",
         display: "flex",
         alignItems: "center",
         cursor: "pointer",
@@ -79,20 +80,21 @@ function VolumeTrack({
             background: muted ? palette.textMuted : palette.accent,
           }}
         />
+        <div
+          style={{
+            position: "absolute",
+            left: `${displayVal}%`,
+            top: "50%",
+            transform: "translate(-50%, -50%)",
+            width: "28px",
+            height: "28px",
+            borderRadius: "999px",
+            background: "#f2f5fa",
+            boxShadow: "0 2px 8px rgba(0, 0, 0, 0.45)",
+            pointerEvents: "none",
+          }}
+        />
       </div>
-      <div
-        style={{
-          position: "absolute",
-          left: `calc(${displayVal}% - 15px)`,
-          top: "3px",
-          width: "30px",
-          height: "30px",
-          borderRadius: "999px",
-          background: "#f2f5fa",
-          boxShadow: "0 2px 8px rgba(0, 0, 0, 0.45)",
-          pointerEvents: "none",
-        }}
-      />
     </div>
   );
 }
@@ -229,6 +231,7 @@ export function VolumePanel({
         maxWidth: "calc(100vw - 32px)",
         maxHeight: "calc(100vh - 110px)",
         background: palette.panel,
+        backdropFilter: "blur(14px)",
         border: `2px solid ${palette.panelEdge}`,
         boxShadow: "0 18px 48px rgba(0, 0, 0, 0.58)",
         zIndex: 2147483643,
@@ -379,6 +382,7 @@ export function VolumePanel({
                 <span
                   style={{
                     width: "60px",
+                    marginLeft: "8px",
                     textAlign: "right",
                     flexShrink: 0,
                     color: isMuted ? palette.textMuted : palette.textTitle,
@@ -500,6 +504,7 @@ export function VolumePanel({
                 <span
                   style={{
                     width: "60px",
+                    marginLeft: "8px",
                     textAlign: "right",
                     flexShrink: 0,
                     color: allMuted ? palette.textMuted : palette.textTitle,

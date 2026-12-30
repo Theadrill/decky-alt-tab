@@ -91,6 +91,7 @@ export function BluetoothPanel({
         maxWidth: "calc(100vw - 32px)",
         maxHeight: "calc(100vh - 110px)",
         background: palette.panel,
+        backdropFilter: "blur(14px)",
         border: `2px solid ${palette.panelEdge}`,
         boxShadow: "0 18px 48px rgba(0, 0, 0, 0.58)",
         zIndex: 2147483643,
