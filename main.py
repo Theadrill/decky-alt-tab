@@ -12,12 +12,19 @@ import json
 import os
 import socket
 import struct
+import sys
 import threading
 import time
 import urllib.parse
 from pathlib import Path
 
 import decky
+
+_PLUGIN_DIR = str(Path(__file__).resolve().parent)
+if _PLUGIN_DIR not in sys.path:
+    sys.path.insert(0, _PLUGIN_DIR)
+
+from daemon import system_io
 
 VALID_LAYOUTS = ("list", "thumbs")
 VALID_GESTURES = ("off", "bottom", "top", "corners-swipe", "corners-tap")
@@ -457,6 +464,25 @@ class Plugin:
     async def get_status(self):
         return _bridge.status()
 
+    async def get_settings(self):
+        return dict(_bridge.settings)
+
+    async def audio_get_meta(self):
+        return await system_io.read_audio_meta()
+
+    async def audio_set_mute(self, muted: bool):
+        ok = await system_io.set_master_mute(bool(muted))
+        return {"ok": ok}
+
+    async def bt_get_state(self):
+        return await system_io.read_bluetooth()
+
+    async def bt_toggle_device(self, addr: str, connected: bool):
+        return await system_io.bt_toggle_device(str(addr), bool(connected))
+
+    async def bt_set_power(self, on: bool):
+        return await system_io.bt_set_power(bool(on))
+
     async def create_touch_installer(self):
         try:
             _bridge.create_touch_installer()
@@ -499,6 +525,10 @@ class Plugin:
         })
         _bridge.save_settings()
         await _bridge.send_settings()
+        try:
+            await decky.emit("alttab_settings", dict(_bridge.settings))
+        except Exception as e:
+            decky.logger.debug("settings emit failed: %s", e)
         return _bridge.status()
 
     async def overlay_commit(self, appid: str = ""):
