@@ -282,15 +282,15 @@ Validation
 - ☑ 4.3 Measure idle/open RAM, CPU, threads, and open latency vs v0.2.5 baseline; record in Section 10.
 - ☐ 4.4 Steam restart, suspend/resume, Bluetooth keyboard reconnect, hot-plug.
 - ☑ 4.5 Error copy (API unavailable), logs, `README.md` updated (fake-app docs replaced with Overlay architecture & failsafes).
-- ☐ 4.6 Update `decky-alt-tab-pr-draft.md` *(file not present in repo)*.
-- ☐ 4.7 Bump to `0.3.0`, changelog, tag, release *(pending user approval)*.
-- ☐ 4.8 Merge decision: `overlay` → `main` *(pending user approval)*.
+- ☑ 4.6 Update `decky-alt-tab-pr-draft.md` *(updated outside repo at `../decky-alt-tab-pr-draft.md` and pushed to PR #1229)*.
+- ☑ 4.7 Bump to `0.3.0`, tag `v0.3.0`, and publish GitHub release (`decky-alt-tab.zip`).
+- ☑ 4.8 Merge decision: `overlay` → `main` (fast-forward, `v0.2.5` tag preserved).
 
 ---
 
 ## 10. Measurements
 
-| Metric | v0.2.5 (baseline) | v0.3.0-dev (overlay) |
+| Metric | v0.2.5 (baseline) | v0.3.0 (overlay) |
 |---|---|---|
 | Daemon RSS (idle) | 111 MB | **33.7 MB** post-deploy / **64.9 MB** after 17 min + captures (-42% to -70%) |
 | Threads | 17 | 11 post-deploy / 18 warm (no 25 ms Tk wake loop) |
