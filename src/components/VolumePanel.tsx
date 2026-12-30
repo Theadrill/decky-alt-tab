@@ -21,9 +21,10 @@ function VolumeTrack({
   onChange: (pct: number) => void;
 }) {
   const draggingRef = useRef(false);
+  const trackRef = useRef<HTMLDivElement | null>(null);
 
   const pctFromEvent = (ev: PointerEvent<HTMLDivElement>): number => {
-    const rect = ev.currentTarget.getBoundingClientRect();
+    const rect = (trackRef.current || ev.currentTarget).getBoundingClientRect();
     if (rect.width <= 0) return value;
     return clampPct(((ev.clientX - rect.left) / rect.width) * 100);
   };
@@ -32,7 +33,9 @@ function VolumeTrack({
 
   return (
     <div
+      data-alttab-volume-hit=""
       onPointerDown={(ev) => {
+        ev.preventDefault();
         ev.stopPropagation();
         draggingRef.current = true;
         ev.currentTarget.setPointerCapture?.(ev.pointerId);
@@ -55,15 +58,18 @@ function VolumeTrack({
       style={{
         position: "relative",
         flex: "1 1 auto",
-        height: "36px",
-        margin: "0 6px",
+        height: "48px",
+        padding: "0 20px",
+        margin: 0,
         display: "flex",
         alignItems: "center",
         cursor: "pointer",
         touchAction: "none",
+        boxSizing: "border-box",
       }}
     >
       <div
+        ref={trackRef}
         style={{
           position: "relative",
           width: "100%",
@@ -382,7 +388,6 @@ export function VolumePanel({
                 <span
                   style={{
                     width: "60px",
-                    marginLeft: "8px",
                     textAlign: "right",
                     flexShrink: 0,
                     color: isMuted ? palette.textMuted : palette.textTitle,
@@ -504,7 +509,6 @@ export function VolumePanel({
                 <span
                   style={{
                     width: "60px",
-                    marginLeft: "8px",
                     textAlign: "right",
                     flexShrink: 0,
                     color: allMuted ? palette.textMuted : palette.textTitle,

@@ -170,6 +170,7 @@ export function useOverlaySession(): OverlaySessionControls {
   const audioGroupsRef = useRef(audioGroups);
   const volPopupRef = useRef(volPopupGroupKey);
   const masterVolRef = useRef(masterVolume);
+  const masterMutedRef = useRef(masterMuted);
   const audioDevRef = useRef(audioDeviceId);
   const btStateRef = useRef(btState);
   const wifiStateRef = useRef(wifiState);
@@ -186,6 +187,7 @@ export function useOverlaySession(): OverlaySessionControls {
   audioGroupsRef.current = audioGroups;
   volPopupRef.current = volPopupGroupKey;
   masterVolRef.current = masterVolume;
+  masterMutedRef.current = masterMuted;
   audioDevRef.current = audioDeviceId;
   btStateRef.current = btState;
   wifiStateRef.current = wifiState;
@@ -399,7 +401,7 @@ export function useOverlaySession(): OverlaySessionControls {
     const next = clampPct(pct);
     setMasterVolume(next);
     if (audioDevRef.current) sendMasterVolume(audioDevRef.current, next);
-    if (next > 0) {
+    if (next > 0 && masterMutedRef.current) {
       setMasterMuted(false);
       void audioSetMute(false).catch(() => {});
     }
