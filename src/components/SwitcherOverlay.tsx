@@ -49,9 +49,13 @@ function CloseButton({
       title={title}
       onClick={onClick}
       style={{
+        appearance: "none",
         width: "48px",
         height: "48px",
+        minWidth: 0,
+        minHeight: 0,
         padding: 0,
+        margin: 0,
         border: "none",
         background: "transparent",
         display: "flex",
@@ -120,6 +124,7 @@ export function SwitcherOverlay({
   const isThumbs = session.layout === "thumbs";
   const count = session.apps.length;
   const cols = Math.max(1, Math.min(count || 1, 5));
+  const thumbsPanelW = Math.max(620, cols * 204 + (cols - 1) * 12 + 48);
 
   const renderPortal = window.SP_REACTDOM?.createPortal || createPortal;
 
@@ -131,8 +136,15 @@ export function SwitcherOverlay({
       }}
       style={{
         position: "fixed",
-        inset: 0,
-        zIndex: 999990,
+        top: 0,
+        left: 0,
+        right: 0,
+        bottom: 0,
+        width: "100vw",
+        height: "100vh",
+        margin: 0,
+        padding: "24px 24px 56px 24px",
+        zIndex: 2147483640,
         background: PALETTE.backdrop,
         backdropFilter: "blur(12px)",
         display: "flex",
@@ -142,7 +154,6 @@ export function SwitcherOverlay({
         userSelect: "none",
         pointerEvents: "auto",
         boxSizing: "border-box",
-        paddingBottom: "32px",
       }}
     >
       {count === 0 ? (
@@ -169,9 +180,9 @@ export function SwitcherOverlay({
             background: PALETTE.panel,
             border: `3px solid ${PALETTE.panelEdge}`,
             boxShadow: "0 20px 60px rgba(0, 0, 0, 0.55)",
-            width: `${cols * 204 + (cols - 1) * 12 + 32}px`,
+            width: `${thumbsPanelW}px`,
             maxWidth: "94vw",
-            maxHeight: "calc(100vh - 160px)",
+            maxHeight: "calc(100vh - 140px)",
             display: "flex",
             flexDirection: "column",
             boxSizing: "border-box",
@@ -180,12 +191,14 @@ export function SwitcherOverlay({
         >
           <div
             style={{
-              height: "64px",
+              display: "block",
+              width: "100%",
               flexShrink: 0,
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              padding: "0 16px",
+              textAlign: "center",
+              lineHeight: "64px",
+              height: "64px",
+              padding: "0 24px",
+              boxSizing: "border-box",
               color: PALETTE.textTitle,
               fontSize: "22px",
               fontWeight: 700,
@@ -194,8 +207,7 @@ export function SwitcherOverlay({
               textOverflow: "ellipsis",
             }}
           >
-            {t.title}
-            <span style={{ fontWeight: 700 }}>{hint}</span>
+            {`${t.title}  ${hint.trim()}`}
           </div>
 
           <div
@@ -203,9 +215,9 @@ export function SwitcherOverlay({
               overflowY: "auto",
               overflowX: "hidden",
               touchAction: "pan-y",
-              padding: "10px 16px 18px 16px",
+              padding: "18px 24px 20px 24px",
               display: "grid",
-              gridTemplateColumns: `repeat(${cols}, minmax(140px, 204px))`,
+              gridTemplateColumns: `repeat(${cols}, minmax(150px, 204px))`,
               gap: "12px",
               justifyContent: "center",
               boxSizing: "border-box",
@@ -244,6 +256,7 @@ export function SwitcherOverlay({
                     style={{
                       width: "100%",
                       height: "116px",
+                      flexShrink: 0,
                       display: "flex",
                       alignItems: "center",
                       justifyContent: "center",
@@ -287,6 +300,7 @@ export function SwitcherOverlay({
                     style={{
                       width: "100%",
                       height: "28px",
+                      flexShrink: 0,
                       display: "flex",
                       alignItems: "center",
                       justifyContent: "center",
@@ -333,7 +347,7 @@ export function SwitcherOverlay({
                       style={{
                         position: "absolute",
                         top: "-16px",
-                        right: "-12px",
+                        right: "-16px",
                         zIndex: 2,
                       }}
                     />
@@ -355,7 +369,7 @@ export function SwitcherOverlay({
             boxShadow: "0 20px 60px rgba(0, 0, 0, 0.55)",
             width: "800px",
             maxWidth: "92vw",
-            maxHeight: "calc(100vh - 160px)",
+            maxHeight: "calc(100vh - 140px)",
             display: "flex",
             flexDirection: "column",
             boxSizing: "border-box",
@@ -364,12 +378,14 @@ export function SwitcherOverlay({
         >
           <div
             style={{
-              height: "90px",
+              display: "block",
+              width: "100%",
               flexShrink: 0,
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              padding: "0 16px",
+              textAlign: "center",
+              lineHeight: "76px",
+              height: "76px",
+              padding: "0 20px",
+              boxSizing: "border-box",
               color: PALETTE.textTitle,
               fontSize: "22px",
               fontWeight: 700,
@@ -378,8 +394,7 @@ export function SwitcherOverlay({
               textOverflow: "ellipsis",
             }}
           >
-            {t.title}
-            <span>{hint}</span>
+            {`${t.title}  ${hint.trim()}`}
           </div>
 
           <div
