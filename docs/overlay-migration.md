@@ -154,10 +154,11 @@ Rule: **evdev remains the single source of truth** for keyboard triggers/nav (`A
 ## 7. Mandatory Failsafes (Non-Negotiable)
 
 1. Every `AddMinimumCompositionStateRequest(2, key)` has a **guaranteed paired** `RemoveMinimumCompositionStateRequest(2, key)` via an idempotent cleanup stored on `window`.
-2. Plugin `onDismount` always invokes cleanup.
-3. Max-session failsafe timer (e.g. 120 s) auto-closes the overlay.
-4. Daemon watches `Esc` and `Steam` via evdev: if the frontend does not confirm close within 1 s, emit `force_close` (backend may invoke CDP cleanup as last resort).
-5. On plugin unload/uninstall, `main.py` ensures no composition request remains leaked.
+2. Every `FocusNavController.SetCatchAllGamepadInput(...)` registration has a **guaranteed paired** `catchAllHandle.Unregister()` invoked in the same idempotent cleanup (prevents leaving gamepad input captured after close/crash).
+3. Plugin `onDismount` always invokes cleanup.
+4. Max-session failsafe timer (e.g. 120 s) auto-closes the overlay.
+5. Daemon watches `Esc` and `Steam` via evdev: if the frontend does not confirm close within 1 s, emit `force_close` (backend may invoke CDP cleanup as last resort).
+6. On plugin unload/uninstall, `main.py` ensures no composition request or catch-all handler remains leaked.
 
 ## 8. Validation Spikes (Phase 1 — Local Only)
 
@@ -165,15 +166,21 @@ Scripts live strictly in the local scratch directory (never committed to the rep
 
 | # | Spike | Question | Result |
 |---|---|---|---|
-| S1 | Touch + drag/scroll inside overlay | Does CEF scrolling work cleanly without leaking touches to the game? | ☐ |
-| S2 | QAM / Main Menu / Volume OSD while overlay open | What renders on top? Do they coexist cleanly? | ☐ |
-| S3 | `backdrop-filter: blur` over running app | Does CSS blur work visually and is GPU/FPS cost acceptable? | ☐ |
-| S4 | Data-URI thumbnails via `decky.emit` (10 apps) | Payload size and decode/paint latency? | ☐ |
-| S5 | Mount-on-open vs pre-mounted hidden | Time to 2nd `requestAnimationFrame` | ☐ |
-| S6 | Reload / double-cleanup with overlay open | Refcount returns to 0 and `STEAM_OVERLAY=0`? | ☐ |
-| S7 | Gamepad (D-pad/A/B) inside overlay | Does Steam route input / `@decky/ui` focus cleanly? | ☐ (info only; Phase 3) |
+| S1 | Touch + drag/scroll inside overlay | Does CEF scrolling work cleanly without leaking touches to the game? | ☑ **PASS** — Smooth finger drag-scroll and tap selection across 14 items on `1280×800` internal display; zero touches leaked to the underlying app. **Constraint discovered:** panel height MUST be viewport-relative (`max-height: calc(100vh - ...)`) to fit `1280×800` handheld and `1280×720` docked displays (fixed pixel heights that fit 1080p overflow 800p). |
+| S2 | QAM / Main Menu / Volume OSD while overlay open | What renders on top? Do they coexist cleanly? | ☑ **PASS** — Physical Volume +/- adjusts volume while Steam's native Volume OSD renders *behind* our overlay without stealing focus (ideal, since we provide our own volume bars). Physical `STEAM` (`27`) and `...` (`28`) buttons cleanly close the overlay and open Steam's menus when our `SetCatchAllGamepadInput` handler invokes `cleanup()` and returns `false`. |
+| S3 | `backdrop-filter: blur` over running app | Does CSS blur work visually and is GPU/FPS cost acceptable? | ☑ **PASS** — `CSS.supports('backdrop-filter', 'blur(12px)') = true` (unprefixed); verified visually on device that `backdrop-filter: blur(12px)` blurs the live app behind the overlay cleanly. (`GAMESCOPE_BLUR_MODE = 0`, `GAMESCOPE_BLUR_RADIUS` absent.) |
+| S4 | Data-URI thumbnails via `decky.emit` (10 apps) | Payload size and decode/paint latency? | ☑ **PASS** — Real `184×116` thumbnail (`thumb_2895711368.ppm`): JPEG q80 = 6.0 KB (8.1 KB base64 URI, 12.3 ms encode) vs PNG = 9.5 KB (12.7 KB URI, 3.8 ms encode). 10 unique JPEG q80 URIs = 78.9 KB total; browser inject 0.7 ms + decode 25.6 ms + 2× rAF paint 15.9 ms = 42.2 ms JS total (57.6 ms CDP round-trip), all decoded cleanly. **Decision:** use JPEG q80 cached per appid. |
+| S5 | Mount-on-open vs pre-mounted hidden | Time to 2nd `requestAnimationFrame` | ☑ **PASS** — 5-run median to 2nd `rAF`: mount-on-open **12.8 ms** (6.1–20.6 ms) vs pre-mounted hidden **13.0 ms** (5.7–17.5 ms). **Decision:** mount-on-open (zero idle DOM/React footprint for identical open latency). |
+| S6 | Reload / double-cleanup with overlay open | Refcount returns to 0 and `STEAM_OVERLAY=0`? | ☑ **PASS** — Paired add/remove + idempotent double-cleanup verified: `m_mapCompositionStateRequests.get(2)` returns to `0`, debug key removed, `STEAM_OVERLAY = 0`, `STEAM_INPUT_FOCUS = 0`. `DeckyPluginLoader.routerHook.addGlobalComponent` / `removeGlobalComponent` confirmed. |
+| S7 | Gamepad (D-pad/A/B) inside overlay | Does Steam route input / `@decky/ui` focus cleanly? | ☑ **PASS** — **Critical discovery & fix:** without intercepting `FocusNavController`, D-pad/B leaked into Steam's invisible background navigation tree (`GamepadUI_Full_Root`), causing `B` to back out to Steam Home behind the overlay. Fixed cleanly via `FocusNavController.SetCatchAllGamepadInput((btn, isDown, isRepeat) => ...)`: returning `true` blocks all leakage, enables D-pad/stick/A/B handling (with Steam's auto-repeat), and closing + returning `false` on `STEAM_GUIDE (27)` / `STEAM_QUICK_MENU (28)` lets physical Steam/`...` buttons work natively. **Requirement noted:** Phase 3 gamepad navigation must cover the *entire* Switcher UI (cards/list, close X, footer bar, all flyout panels, side buttons), not only the app list. |
 
-**Gate:** S1, S2, S4, and S6 must pass before starting Phase 2. S3 and S5 govern design choices. S7 does not block Phase 2.
+**Gate:** S1, S2, S4, S6, and S7 all passed; ready for Phase 2.
+
+**Finalized Design Choices from Phase 1:**
+- **Mount strategy:** mount-on-open (unmount on close) — identical latency (~12.8 ms) with zero idle footprint.
+- **Visuals:** CSS `backdrop-filter: blur(12px)` + translucent dark tint; strict viewport-relative sizing (`max-height` fitting `1280×800` handheld and `1280×720` docked displays with footer space reserved).
+- **Thumbnails:** JPEG q80 base64 data URIs cached per appid (~6 KB each).
+- **Input isolation:** `FocusNavController.SetCatchAllGamepadInput` is **mandatory starting in Phase 2** (even before full Phase 3 gamepad navigation) so D-pad/B never drive Steam's invisible background UI while the overlay is open; closing and returning `false` on `STEAM_GUIDE (27)` / `STEAM_QUICK_MENU (28)` keeps physical Steam and `...` buttons working natively.
 
 ---
 
@@ -193,11 +200,11 @@ Legend: ☐ pending · ☑ done. Each phase ends with focused commit(s) on `over
 - ☑ Branch `overlay` pushed to `origin` (`main` untouched).
 
 ### Phase 1 — Spikes (Local Scratch Only)
-- ☐ 1.1 Automated benchmarks script (`S4` data URI JPEG vs PNG + 10-img decode, `S5` mount-on-open vs pre-mounted hidden, `S6` refcount/double-cleanup, `S3` gamescope blur atom inspection).
-- ☐ 1.2 Interactive spike overlay harness (`S1` touch/scroll 14 cards, `S2` Main Menu/QAM/Volume OSD, `S3` live CSS blur toggle, `S7` gamepad/key watcher).
-- ☐ 1.3 User tests `S1`, `S2`, `S3`, `S7` on device and reports observations.
-- ☐ 1.4 Record all results in Section 8 and finalize design choices (mount strategy, blur, menu handling).
-- ☐ 1.5 **Commit:** `docs: record Phase 1 overlay spike results`.
+- ☑ 1.1 Automated benchmarks script (`S4` data URI JPEG vs PNG + 10-img decode, `S5` mount-on-open vs pre-mounted hidden, `S6` refcount/double-cleanup, `S3` gamescope blur atom inspection).
+- ☑ 1.2 Interactive spike overlay harness (`S1` touch/scroll 14 cards, `S2` Main Menu/QAM/Volume OSD, `S3` live CSS blur toggle, `S7` gamepad `SetCatchAllGamepadInput` isolation).
+- ☑ 1.3 User tests `S1`, `S2`, `S3`, `S7` on device (including internal `1280×800` screen, physical Vol+/-/STEAM/`...` buttons) and reports observations.
+- ☑ 1.4 Record all results in Section 8 and finalize design choices (mount-on-open, JPEG q80, CSS blur, viewport-relative height, mandatory `SetCatchAllGamepadInput`).
+- ☑ 1.5 **Commit:** `docs: record Phase 1 overlay spike results`.
 
 ### Phase 2 — Core Switcher in Overlay
 Goal: `Alt+Tab` / `Super` / touch gesture opens Overlay; shows real apps with icon + thumbnail; navigate, switch, close app (two-tap X), cancel. **No footer yet.**
@@ -206,16 +213,16 @@ Daemon & bridge
 - ☐ 2.1 Create headless `alttab_core.py` (no Tk): X11, evdev, touch gestures, MRU, `app_info`, icons, thumbnails, `Session` state machine, commit/cancel/quick-tap. No `STEAM_GAME=777001`, no `REFRONT`, no OSD suppression.
 - ☐ 2.2 Define line-delimited JSON protocol (Section 4.1) over Unix socket in `DECKY_PLUGIN_RUNTIME_DIR`.
 - ☐ 2.3 Expand `main.py`: Unix socket server, `decky.emit` / `callable` forwarding, reconnect, watchdog, persisted settings (no env-var restarts), `force_close` handling.
-- ☐ 2.4 Deliver icons/thumbnails as small JPEG/PNG base64 data URIs (cached per appid; incremental `thumb` events).
+- ☐ 2.4 Deliver icons/thumbnails as small JPEG q80 base64 data URIs (cached per appid; incremental `thumb` events).
 - ☐ 2.5 Strip from core: Tk window, fake app, `set_baselayer([APPID]+...)`, anti-steal loop in `mru_thread`, `REFRONT`, OSD suppression. Keep `set_baselayer` for committing switches.
 
 Frontend
-- ☐ 2.6 `useOverlayComposition` hook (paired add/remove for state `2`, idempotent cleanup, feature detection).
-- ☐ 2.7 Overlay root registered via `routerHook.addGlobalComponent` (mount strategy per S5).
-- ☐ 2.8 UI: `thumbs` and `list` layouts, selection state, mode hint (alt/sticky/touch), empty state — matching current layout with translucency/blur per S3.
+- ☐ 2.6 `useOverlayComposition` hook (paired add/remove for state `2`, mandatory `FocusNavController.SetCatchAllGamepadInput` isolation passing `STEAM_GUIDE (27)` / `STEAM_QUICK_MENU (28)` through after closing, idempotent cleanup, feature detection).
+- ☐ 2.7 Overlay root registered via `routerHook.addGlobalComponent` (mount-on-open per S5).
+- ☐ 2.8 UI: `thumbs` and `list` layouts, selection state, mode hint (alt/sticky/touch), empty state — matching current layout with CSS `backdrop-filter: blur(12px)` and strict viewport-relative sizing (`max-height` fitting `1280×800` and `1280×720` with footer space reserved).
 - ☐ 2.9 Interaction: touch/mouse/wheel, scroll, two-tap close (`X` → ✓), backdrop tap cancels.
 - ☐ 2.10 Steam actions: direct `SetRunningApp` on commit, `TerminateApp` on close, cleanup in `onDismount`.
-- ☐ 2.11 All 5 mandatory failsafes (Section 7) implemented and tested.
+- ☐ 2.11 All 6 mandatory failsafes (Section 7, including `catchAllHandle.Unregister()`) implemented and tested.
 
 Validation
 - ☐ 2.12 Manual checklist: quick-tap Alt+Tab, held Alt+Tab, Shift+Tab, Super, edge gesture, middle-button hold, Esc, 1 app, 0 apps, 10+ apps (scroll), app closing mid-session.
@@ -231,7 +238,7 @@ Validation
 - ☐ 3.7 Built-in color themes (Midnight/Green/Purple/Amber/High contrast) as CSS classes; `Steam` inherits CSS Loader; override toggle.
 - ☐ 3.8 PT/EN localization fully in frontend (drop `ALTTAB_LANG`).
 - ☐ 3.9 **Live settings** (no daemon restart): layout, thumb TTL, gesture, zones, menu swipes, footer, theme.
-- ☐ 3.10 **Gamepad navigation** (D-pad/A/B/Y) via `@decky/ui` (Decision 2).
+- ☐ 3.10 **Full-UI gamepad navigation** (D-pad/stick/A/B/X/Y across the *entire* Switcher UI: app cards/list, close X, footer bar, all flyout panels, sliders, and side STEAM/OPTIONS buttons) over `SetCatchAllGamepadInput` (Decision 2 & S7 finding).
 - ☐ 3.11 Touch haptics via `SteamClient.Input.TriggerSimpleHapticEvent`.
 - ☐ 3.12 **Delete `alttab_daemon.py` (Tk)** and dead code (Decision 3). Update `main.py`, `package.json`, `README.md`.
 - ☐ 3.13 Focused commits per feature.
