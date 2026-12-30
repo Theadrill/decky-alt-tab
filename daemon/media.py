@@ -322,9 +322,14 @@ def _find_steam_art(appid):
     return None
 
 
-def get_cached_thumb_uri(appid, thumb_ttl):
+def _thumb_path(appid, win=None):
+    name = f"thumb_{appid}_{win}.jpg" if win else f"thumb_{appid}.jpg"
+    return os.path.join(CACHE_DIR, name)
+
+
+def get_cached_thumb_uri(appid, thumb_ttl, win=None):
     """Return (data_uri_or_None, is_fresh) for cached JPEG q80 window snapshot."""
-    path = os.path.join(CACHE_DIR, f"thumb_{appid}.jpg")
+    path = _thumb_path(appid, win)
     uri, mt = _read_cached_uri(path, "image/jpeg")
     if uri is None:
         return None, False
@@ -371,7 +376,7 @@ def capture_thumb_uri(appid, win, log_fn=None):
         GdkPixbuf = _get_gdk_pixbuf()
         pb = GdkPixbuf.Pixbuf.new_from_data(rgb, GdkPixbuf.Colorspace.RGB, False, 8, tw, th, tw * 3)
         buf, uri = _encode_pixbuf_uri(pb, "jpeg", quality=80)
-        dst = os.path.join(CACHE_DIR, f"thumb_{appid}.jpg")
+        dst = _thumb_path(appid, win)
         _write_atomic(dst, buf)
         _DATA_URI_CACHE[dst] = (os.path.getmtime(dst), uri)
         return uri
@@ -416,4 +421,4 @@ class ThumbRefresher:
                         break
                 uri = capture_thumb_uri(appid, win, self._log)
                 if uri:
-                    self._on_ready(session_id, appid, uri)
+                    self._on_ready(session_id, appid, win, uri)

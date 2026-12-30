@@ -145,15 +145,44 @@ export function acquireOverlay(
   return cleanup;
 }
 
-export function notifyRunningApp(appid: string): void {
+export function notifyRunningApp(appid: string, win?: string | null): void {
   const num = Number(appid);
   if (!Number.isFinite(num) || num <= 0 || num === 769 || num === 413090 || num === 413091) {
     return;
   }
   try {
-    steamGlobals().SteamUIStore?.SetRunningApp?.(num);
+    const g = steamGlobals();
+    const numWin = win ? Number(win) : 0;
+    if (Number.isFinite(numWin) && numWin > 0) {
+      g.SteamUIStore?.m_WindowStore?.SetFocusedAppWindowID?.(num, numWin);
+    }
+    g.SteamUIStore?.SetRunningApp?.(num);
   } catch {
     // ignore
+  }
+}
+
+export function closeGameWindow(appid: string, win: string | null): boolean {
+  const numApp = Number(appid);
+  const numWin = win ? Number(win) : 0;
+  if (
+    !Number.isFinite(numApp) ||
+    numApp <= 0 ||
+    numApp === 769 ||
+    numApp === 413090 ||
+    numApp === 413091 ||
+    !Number.isFinite(numWin) ||
+    numWin <= 0
+  ) {
+    return false;
+  }
+  try {
+    const fn = steamGlobals().SteamClient?.System?.UI?.CloseGameWindow;
+    if (typeof fn !== "function") return false;
+    fn(numApp, numWin);
+    return true;
+  } catch {
+    return false;
   }
 }
 

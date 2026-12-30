@@ -149,8 +149,8 @@ def main():
     input_mon = InputMonitor(work_q, log, stop_event)
     controller_ref = [None]
 
-    def _on_thumb_ready(session_id, appid, data_uri):
-        work_q.put(("thumb", (session_id, appid, data_uri)))
+    def _on_thumb_ready(session_id, appid, win, data_uri):
+        work_q.put(("thumb", (session_id, appid, win, data_uri)))
 
     refresher = media.ThumbRefresher(_on_thumb_ready, log)
     controller = SessionController(emit_json, mru, refresher, input_mon, log)

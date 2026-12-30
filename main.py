@@ -531,8 +531,8 @@ class Plugin:
             decky.logger.debug("settings emit failed: %s", e)
         return _bridge.status()
 
-    async def overlay_commit(self, appid: str = ""):
-        await _bridge.send_cmd({"cmd": "commit", "appid": appid})
+    async def overlay_commit(self, appid: str = "", win: str = ""):
+        await _bridge.send_cmd({"cmd": "commit", "appid": appid, "win": win})
         _bridge._overlay_open = False
         return {"ok": True}
 
@@ -545,8 +545,8 @@ class Plugin:
         await _bridge.send_cmd({"cmd": "select", "index": int(index)})
         return {"ok": True}
 
-    async def overlay_close_app(self, appid: str):
-        await _bridge.send_cmd({"cmd": "close_app", "appid": str(appid)})
+    async def overlay_close_app(self, appid: str, win: str = ""):
+        await _bridge.send_cmd({"cmd": "close_app", "appid": str(appid), "win": str(win)})
         return {"ok": True}
 
     async def overlay_state(self, is_open: bool):

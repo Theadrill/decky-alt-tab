@@ -324,13 +324,13 @@ export function SwitcherOverlay({ ctrl }: { ctrl: OverlaySessionControls }) {
               const armed = armedCloseIdx === idx;
               return (
                 <div
-                  key={app.appid}
+                  key={app.id}
                   ref={(el) => {
                     itemRefs.current[idx] = el;
                   }}
                   onClick={(ev) => {
                     ev.stopPropagation();
-                    ctrl.commit(app.appid);
+                    ctrl.commit(app.appid, app.win);
                   }}
                   style={{
                     position: "relative",
@@ -513,13 +513,13 @@ export function SwitcherOverlay({ ctrl }: { ctrl: OverlaySessionControls }) {
               const armed = armedCloseIdx === idx;
               return (
                 <div
-                  key={app.appid}
+                  key={app.id}
                   ref={(el) => {
                     itemRefs.current[idx] = el;
                   }}
                   onClick={(ev) => {
                     ev.stopPropagation();
-                    ctrl.commit(app.appid);
+                    ctrl.commit(app.appid, app.win);
                   }}
                   style={{
                     height: `${s(52)}px`,

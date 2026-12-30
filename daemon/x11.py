@@ -281,9 +281,24 @@ def set_baselayer(appids):
         xprop(["-root", "-f", "GAMESCOPECTRL_BASELAYER_APPID", "32c", "-set", "GAMESCOPECTRL_BASELAYER_APPID", val], ":0")
 
 
+def set_baselayer_window(win):
+    val = str(win) if win and str(win) != "0" else "0"
+    try:
+        _x11_set_cardinals("GAMESCOPECTRL_BASELAYER_WINDOW", [val], ":0")
+    except Exception:
+        xprop(["-root", "-f", "GAMESCOPECTRL_BASELAYER_WINDOW", "32c", "-set", "GAMESCOPECTRL_BASELAYER_WINDOW", val], ":0")
+
+
 def focused_app():
     vals = read_cardinal_root("GAMESCOPE_FOCUSED_APP")
     return vals[0] if vals else None
+
+
+def focused_window():
+    vals = read_cardinal_root("GAMESCOPE_FOCUSED_WINDOW")
+    if vals and vals[0] != "0":
+        return vals[0]
+    return None
 
 
 def app_closable(appid):
@@ -297,6 +312,39 @@ def focusable_apps():
     return [a for a in read_cardinal_root("GAMESCOPE_FOCUSABLE_APPS") if a not in INTERNAL_APPIDS]
 
 
+def _read_window_meta(win):
+    name = None
+    for prop_name in ("_NET_WM_NAME", "WM_NAME"):
+        try:
+            raw_name = _x11_get_text_prop(win, prop_name, ":1")
+            if raw_name is not None:
+                val = raw_name.decode("utf-8", "ignore").strip()
+                if val:
+                    name = val
+                    break
+        except Exception:
+            pass
+    if name is None:
+        for prop_name in ("_NET_WM_NAME", "WM_NAME"):
+            out = xprop(["-id", win, prop_name], ":1")
+            if "=" in out:
+                val = out.split("=", 1)[1].strip().strip('"')
+                if val:
+                    name = val
+                    break
+    classes = None
+    try:
+        raw_wc = _x11_get_text_prop(win, "WM_CLASS", ":1")
+        if raw_wc is not None:
+            classes = [p.decode("utf-8", "ignore") for p in raw_wc.split(b"\x00") if p]
+    except Exception:
+        classes = None
+    if classes is None:
+        wc = xprop(["-id", win, "WM_CLASS"], ":1")
+        classes = re.findall(r'"([^"]*)"', wc)
+    return name or "", [c for c in classes if c]
+
+
 def app_info():
     """Return appid -> (title, win_id, wm_classes, pid) from GAMESCOPE_FOCUSABLE_WINDOWS."""
     vals = read_cardinal_root("GAMESCOPE_FOCUSABLE_WINDOWS")
@@ -305,29 +353,46 @@ def app_info():
         win, appid = vals[i], vals[i + 1]
         if appid in INTERNAL_APPIDS or appid in info:
             continue
-        name = None
-        try:
-            raw_name = _x11_get_text_prop(win, "_NET_WM_NAME", ":1")
-            if raw_name is not None:
-                name = raw_name.decode("utf-8", "ignore").strip()
-        except Exception:
-            name = None
-        if name is None:
-            out = xprop(["-id", win, "_NET_WM_NAME"], ":1")
-            name = out.split("=", 1)[1].strip().strip('"') if "=" in out else ""
-        classes = None
-        try:
-            raw_wc = _x11_get_text_prop(win, "WM_CLASS", ":1")
-            if raw_wc is not None:
-                classes = [p.decode("utf-8", "ignore") for p in raw_wc.split(b"\x00") if p]
-        except Exception:
-            classes = None
-        if classes is None:
-            wc = xprop(["-id", win, "WM_CLASS"], ":1")
-            classes = re.findall(r'"([^"]*)"', wc)
+        name, classes = _read_window_meta(win)
         pid = vals[i + 2] if i + 2 < len(vals) else None
-        info[appid] = (name or f"App {appid}", win, [c for c in classes if c], pid)
+        info[appid] = (name or f"App {appid}", win, classes, pid)
     return info
+
+
+def focusable_windows():
+    """Return list of (appid, win_id, title, wm_classes, pid) for each visible window."""
+    apps = focusable_apps()
+    vals = read_cardinal_root("GAMESCOPE_FOCUSABLE_WINDOWS")
+    by_app = {}
+    seen_wins = set()
+    for i in range(0, len(vals) - 2, 3):
+        win, appid, pid = vals[i], vals[i + 1], vals[i + 2]
+        if appid in INTERNAL_APPIDS or not win or win == "0":
+            continue
+        key = (appid, win)
+        if key in seen_wins:
+            continue
+        seen_wins.add(key)
+        name, classes = _read_window_meta(win)
+        by_app.setdefault(appid, []).append((win, name, classes, pid))
+
+    ordered_apps = list(apps)
+    for appid in by_app:
+        if appid not in ordered_apps:
+            ordered_apps.append(appid)
+
+    result = []
+    for appid in ordered_apps:
+        wins = by_app.get(appid)
+        if not wins:
+            result.append((appid, None, f"App {appid}", [], None))
+            continue
+        if len(wins) > 1:
+            titled = [w for w in wins if w[1]]
+            wins = titled if titled else [wins[0]]
+        for win, name, classes, pid in wins:
+            result.append((appid, win, name or f"App {appid}", classes, pid))
+    return result
 
 
 def _sample_ximage_rgb(img_ptr, w, h, tw, th):
@@ -421,7 +486,7 @@ def capture_window_rgb(win, max_w=184, max_h=116):
 
 
 class MruTracker:
-    """Watches GAMESCOPE_FOCUSED_APP on DISPLAY :0 and maintains an MRU app list."""
+    """Watches GAMESCOPE_FOCUSED_APP and GAMESCOPE_FOCUSED_WINDOW on :0 and tracks MRU windows."""
 
     def __init__(self, log_fn, stop_event):
         self._log = log_fn
@@ -430,13 +495,16 @@ class MruTracker:
         self._mru = []
         self._thread = None
 
-    def push(self, appid):
+    def push(self, appid, win=None):
         if not appid or appid in INTERNAL_APPIDS:
             return
+        norm_win = str(win) if win and str(win) != "0" else None
         with self._lock:
-            if appid in self._mru:
-                self._mru.remove(appid)
-            self._mru.insert(0, appid)
+            if norm_win is not None:
+                self._mru = [item for item in self._mru if item != (appid, norm_win) and item != (appid, None)]
+            else:
+                self._mru = [item for item in self._mru if item[0] != appid]
+            self._mru.insert(0, (appid, norm_win))
 
     def snapshot(self):
         with self._lock:
@@ -445,7 +513,7 @@ class MruTracker:
     def start(self):
         if self._thread is not None and self._thread.is_alive():
             return
-        self.push(focused_app())
+        self.push(focused_app(), focused_window())
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
@@ -453,6 +521,7 @@ class MruTracker:
         dpy = None
         root = 0
         focused_atom = 0
+        focused_win_atom = 0
         xfd = -1
         ev = _XEvent()
         lib = None
@@ -461,6 +530,7 @@ class MruTracker:
             dpy = _x11_open(lib, ":0")
             root = lib.XDefaultRootWindow(dpy)
             focused_atom = lib.XInternAtom(dpy, b"GAMESCOPE_FOCUSED_APP", 0)
+            focused_win_atom = lib.XInternAtom(dpy, b"GAMESCOPE_FOCUSED_WINDOW", 0)
             lib.XSelectInput(dpy, root, _PROPERTY_CHANGE_MASK)
             lib.XFlush(dpy)
             xfd = lib.XConnectionNumber(dpy)
@@ -478,17 +548,26 @@ class MruTracker:
             skip_read = False
             while not self._stop.is_set():
                 if not skip_read:
-                    cur = None
+                    cur_app = None
+                    cur_win = None
                     if dpy and focused_atom:
                         try:
                             vals = _x11_get_cardinals_on(lib, dpy, root, focused_atom)
-                            cur = vals[0] if vals else None
+                            cur_app = vals[0] if vals else None
                         except Exception:
-                            cur = focused_app()
+                            cur_app = focused_app()
                     else:
-                        cur = focused_app()
-                    if cur:
-                        self.push(cur)
+                        cur_app = focused_app()
+                    if dpy and focused_win_atom:
+                        try:
+                            wvals = _x11_get_cardinals_on(lib, dpy, root, focused_win_atom)
+                            cur_win = wvals[0] if (wvals and wvals[0] != "0") else None
+                        except Exception:
+                            cur_win = focused_window()
+                    else:
+                        cur_win = focused_window()
+                    if cur_app:
+                        self.push(cur_app, cur_win)
                 skip_read = False
 
                 if xfd >= 0:
@@ -498,7 +577,7 @@ class MruTracker:
                             got_focus = False
                             while lib.XPending(dpy) > 0:
                                 lib.XNextEvent(dpy, ctypes.byref(ev))
-                                if ev.type == _PROPERTY_NOTIFY and ev.xproperty.atom == focused_atom:
+                                if ev.type == _PROPERTY_NOTIFY and ev.xproperty.atom in (focused_atom, focused_win_atom):
                                     got_focus = True
                             if not got_focus:
                                 skip_read = True

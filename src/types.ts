@@ -26,7 +26,9 @@ export interface Palette {
 }
 
 export interface AppEntry {
+  id: string;
   appid: string;
+  win: string | null;
   name: string;
   icon: string | null;
   thumb: string | null;
@@ -136,15 +138,30 @@ export type DaemonEvent =
       apps: AppEntry[];
     }
   | { type: "nav"; session_id: number; sel: number }
-  | { type: "thumb"; session_id: number; appid: string; data: string }
-  | { type: "app_removed"; session_id: number; appid: string; sel: number }
+  | {
+      type: "thumb";
+      session_id: number;
+      id?: string;
+      appid: string;
+      win?: string | null;
+      data: string;
+    }
+  | {
+      type: "app_removed";
+      session_id: number;
+      id?: string;
+      appid: string;
+      win?: string | null;
+      sel: number;
+    }
   | {
       type: "close";
       session_id: number;
       reason: "commit" | "cancel" | "steam_menu";
       appid: string | null;
+      win?: string | null;
     }
-  | { type: "switched"; appid: string }
+  | { type: "switched"; appid: string; win?: string | null }
   | { type: "menu_gesture"; which: SteamMenuTarget }
   | { type: "force_close" };
 
@@ -230,6 +247,7 @@ export interface SteamGlobals {
     MainWindowInstance?: SteamWindowInstanceLike;
     m_WindowStore?: {
       MainWindowInstance?: SteamWindowInstanceLike;
+      SetFocusedAppWindowID?: (appid: number, windowId: number) => void;
     };
     SetRunningApp?: (appid: number) => void;
   };
@@ -261,6 +279,9 @@ export interface SteamGlobals {
       ) => void;
     };
     System?: {
+      UI?: {
+        CloseGameWindow?: (appid: number, windowId: number) => void;
+      };
       RegisterForBatteryStateChanges?: (
         cb: (state: RawBatteryState) => void,
       ) => UnregisterableHandle | void;

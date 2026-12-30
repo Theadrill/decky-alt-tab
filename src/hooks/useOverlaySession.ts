@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   GamepadButtonId,
   acquireOverlay,
+  closeGameWindow,
   forceOverlayCleanup,
   getOverlayWindow,
   notifyRunningApp,
@@ -57,10 +58,10 @@ const DEFAULT_SETTINGS: SettingsSnapshot = {
   lang: "en",
 };
 
-const overlayCommit = callable<[appid?: string], { ok: boolean }>("overlay_commit");
+const overlayCommit = callable<[appid?: string, win?: string], { ok: boolean }>("overlay_commit");
 const overlayCancel = callable<[], { ok: boolean }>("overlay_cancel");
 const overlaySelect = callable<[index: number], { ok: boolean }>("overlay_select");
-const overlayCloseApp = callable<[appid: string], { ok: boolean }>("overlay_close_app");
+const overlayCloseApp = callable<[appid: string, win?: string], { ok: boolean }>("overlay_close_app");
 const overlayState = callable<[isOpen: boolean], { ok: boolean }>("overlay_state");
 const getSettings = callable<[], SettingsSnapshot>("get_settings");
 const audioGetMeta = callable<[], AudioMeta>("audio_get_meta");
@@ -99,7 +100,7 @@ export interface OverlaySessionControls {
   wifiPending: Record<string, "connect" | "disconnect">;
   wifiPowerBusy: boolean;
   // Actions
-  commit: (appid?: string) => void;
+  commit: (appid?: string, win?: string | null) => void;
   cancel: () => void;
   openMenuAndClose: (which: SteamMenuTarget) => void;
   openSettingsAndClose: (page: "Bluetooth" | "Internet") => void;
@@ -228,16 +229,19 @@ export function useOverlaySession(): OverlaySessionControls {
   }, [releaseOverlay, resetUiState]);
 
   const commit = useCallback(
-    (appid?: string) => {
+    (appid?: string, win?: string | null) => {
       const cur = sessionRef.current;
-      const target = appid || cur?.apps[cur.sel]?.appid || "";
+      const targetApp = appid || cur?.apps[cur.sel]?.appid || "";
+      const targetWin = appid ? (win ?? null) : (cur?.apps[cur.sel]?.win ?? null);
+      if (targetApp) {
+        notifyRunningApp(targetApp, targetWin);
+      }
       releaseOverlay();
       resetUiState();
       setSession(null);
-      if (target) {
+      if (targetApp) {
         triggerHaptic();
-        void overlayCommit(target).catch(() => {});
-        notifyRunningApp(target);
+        void overlayCommit(targetApp, targetWin || "").catch(() => {});
       } else {
         void overlayCancel().catch(() => {});
       }
@@ -286,11 +290,16 @@ export function useOverlaySession(): OverlaySessionControls {
     }
     const target = cur.apps[index];
     setArmedCloseIdx(null);
-    terminateApp(target.appid);
-    void overlayCloseApp(target.appid).catch(() => {});
+    const sameAppCount = cur.apps.filter((a) => a.appid === target.appid).length;
+    const closedSingle =
+      sameAppCount > 1 && target.win ? closeGameWindow(target.appid, target.win) : false;
+    if (!closedSingle) {
+      terminateApp(target.appid);
+    }
+    void overlayCloseApp(target.appid, target.win || "").catch(() => {});
     setSession((prev) => {
       if (!prev) return prev;
-      const nextApps = prev.apps.filter((a) => a.appid !== target.appid);
+      const nextApps = prev.apps.filter((a) => a.id !== target.id);
       let nextSel = prev.sel;
       if (nextApps.length === 0) nextSel = 0;
       else if (nextSel >= nextApps.length) nextSel = nextApps.length - 1;
@@ -954,7 +963,9 @@ export function useOverlaySession(): OverlaySessionControls {
           setSession((prev) => {
             if (!prev || prev.sessionId !== ev.session_id) return prev;
             const nextApps = prev.apps.map((a) =>
-              a.appid === ev.appid ? { ...a, thumb: ev.data } : a,
+              (ev.id ? a.id === ev.id : a.appid === ev.appid)
+                ? { ...a, thumb: ev.data }
+                : a,
             );
             return { ...prev, apps: nextApps };
           });
@@ -962,13 +973,15 @@ export function useOverlaySession(): OverlaySessionControls {
         case "app_removed":
           setSession((prev) => {
             if (!prev || prev.sessionId !== ev.session_id) return prev;
-            const nextApps = prev.apps.filter((a) => a.appid !== ev.appid);
+            const nextApps = prev.apps.filter((a) =>
+              ev.id ? a.id !== ev.id : a.appid !== ev.appid,
+            );
             return { ...prev, apps: nextApps, sel: ev.sel };
           });
           break;
         case "close":
           if (ev.reason === "commit" && ev.appid) {
-            notifyRunningApp(ev.appid);
+            notifyRunningApp(ev.appid, ev.win ?? null);
           }
           closeLocal();
           break;
@@ -976,7 +989,7 @@ export function useOverlaySession(): OverlaySessionControls {
           closeLocal();
           break;
         case "switched":
-          notifyRunningApp(ev.appid);
+          notifyRunningApp(ev.appid, ev.win ?? null);
           break;
         case "menu_gesture":
           openSteamMenu(ev.which);
