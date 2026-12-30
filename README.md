@@ -16,12 +16,12 @@ Starting in **v0.3.0**, the switcher no longer spawns a separate fake-app Tkinte
 
 - **React Overlay frontend (`src/`)**: mounts on open inside Steam's `BrowserWindow` using `CompositionStateStore.AddMinimumCompositionStateRequest(2, ...)` (`UIComposition.Overlay = 2`) with real CSS `backdrop-filter: blur(12px)`, proportional viewport/DPR scaling (`1280×800` handheld @ `dpr=1.5`, docked `720p`/`1080p`), and live resize support. Zero idle React/DOM footprint when closed.
 - **Gamepad input isolation**: while open, `FocusNavController.SetCatchAllGamepadInput` prevents D-pad/stick/B input from leaking into Steam's hidden UI. You can navigate the entire UI (app cards/list, two-tap close button, `STEAM`/`OPTIONS` side buttons, footer bar, and all flyout panels/sliders) with the controller. Physical `STEAM` and `...` buttons close the overlay and pass through natively.
-- **Headless Python daemon (`daemon/`)**: spawned by `main.py` over stdin/stdout JSON-lines (no sockets, no Tk, no focus-steal fighting). Handles read-only `evdev` keyboard/mouse/touch input, Gamescope X11 app discovery/MRU/`GAMESCOPECTRL_BASELAYER_APPID` switching, PNG icon resolution, JPEG q80 thumbnail caching, and async `bluetoothctl` / PipeWire mute helpers (`daemon/system_io.py`).
+- **Headless Python daemon (`daemon/`)**: spawned by `main.py` over stdin/stdout JSON-lines (no sockets, no Tk, no focus-steal fighting). Handles read-only `evdev` keyboard/mouse/touch input, Gamescope X11 per-window discovery (multiple windows within the same AppID appear as separate Windows-style cards), per-window MRU tracking, `GAMESCOPECTRL_BASELAYER_APPID` + `GAMESCOPECTRL_BASELAYER_WINDOW` switching, PNG icon resolution, per-window JPEG q80 thumbnail caching, and async `bluetoothctl` / PipeWire mute helpers (`daemon/system_io.py`).
 - **Native Steam APIs inside Decky**:
   - **Audio**: `SteamClient.System.Audio` push events for master and per-app volumes (`wpctl`/`pactl` used only for mute flag and stream metadata).
   - **Wi-Fi**: `SystemNetworkStore` and `SteamClient.System.Network` (toggle radio, connect/disconnect saved networks, open Steam Internet settings).
   - **Battery**: `SystemPowerStore` and `SteamClient.System.RegisterForBatteryStateChanges`.
-  - **Menus, close & haptics**: `MenuStore` (`STEAM`/`OPTIONS`), `SteamClient.Apps.TerminateApp`, `SteamClient.Input.TriggerSimpleHapticEvent`.
+  - **Menus, close & haptics**: `MenuStore` (`STEAM`/`OPTIONS`), `SteamUIStore.m_WindowStore.SetFocusedAppWindowID`, `SteamClient.System.UI.CloseGameWindow` (closes only the selected window when multiple windows of the same app are open), `SteamClient.Apps.TerminateApp` (only/last window), and `SteamClient.Input.TriggerSimpleHapticEvent`.
 - **Live settings & themes**: changing layout, thumbnail TTL, gestures, footer, theme, or language updates immediately without restarting the daemon. Built-in themes (`Midnight`, `Green`, `Purple`, `Amber`, `High contrast`) and `Steam` (inheriting CSS Loader variables, including glass tokens) are supported.
 
 ### Touch & middle-button gestures
@@ -50,7 +50,7 @@ A touch-sized `64px` info bar (scaled proportionally with the display) sits at t
 ## Limitations
 
 - Game Mode only; a physical keyboard is required for Alt+Tab.
-- **No legacy Tkinter fallback**: if Valve changes `CompositionStateStore` in a future Steam update and the Overlay API becomes unavailable, the plugin disables the switcher and displays a notice in settings (v0.2.5 remains on branch `main` / git history if needed).
+- **No legacy Tkinter fallback**: if Valve changes `CompositionStateStore` in a future Steam update and the Overlay API becomes unavailable, the plugin disables the switcher and displays a notice in settings (v0.2.5 remains tagged in git history).
 - Thumbnails are cached snapshots (default 300 s TTL per app), not live video. Games presenting via direct scanout (common in Vulkan/Proton) can return a black buffer, in which case the app icon is shown (except for the focused app captured from gamescope's composited frame when supported).
 - Listen-only input means the start of a touch edge swipe (~20 px) or a short middle-click still reaches the underlying app.
 - Bluetooth still relies on `bluetoothctl` because Steam does not expose a `SteamClient.System.Bluetooth` API.
