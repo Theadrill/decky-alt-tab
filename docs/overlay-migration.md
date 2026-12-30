@@ -237,29 +237,29 @@ Legend: ☐ pending · ☑ done. Each phase ends with focused commit(s) on `over
 Goal: `Alt+Tab` / `Super` / touch gesture opens Overlay; shows real apps with icon + thumbnail; navigate, switch, close app (two-tap X), cancel. **No footer yet.** *(Phase 2 commits stay local until user requests push.)*
 
 Daemon & bridge
-- ☐ 2.0 Delete legacy `alttab_daemon.py` on `overlay` (Decision 6; reference `git show main:alttab_daemon.py` when porting).
-- ☐ 2.1 Create modular headless `daemon/` package (no Tk, no `STEAM_GAME=777001`, no `REFRONT`, no OSD suppression):
+- ☑ 2.0 Delete legacy `alttab_daemon.py` on `overlay` (Decision 6; reference `git show main:alttab_daemon.py` when porting).
+- ☑ 2.1 Create modular headless `daemon/` package (no Tk, no `STEAM_GAME=777001`, no `REFRONT`, no OSD suppression):
   - `daemon/x11.py` (Gamescope atoms, `MruTracker`, `set_baselayer`, `capture_window_rgb`)
   - `daemon/input_evdev.py` (`InputMonitor`: keyboard, middle-hold mouse, touch gestures, netlink hot-plug)
   - `daemon/media.py` (icons + JPEG q80 thumbnail cache + `ThumbRefresher`)
   - `daemon/session.py` (`SessionController`: 120 ms tolerance, quick-tap, sticky, commit/cancel, `force_close` Esc guard)
   - `daemon/server.py` + `daemon/__main__.py` (flock, parent-pid watch, stdin/stdout JSON-lines server)
-- ☐ 2.2 Define line-delimited JSON protocol (Section 4.1) over stdin/stdout (Floater pattern).
-- ☐ 2.3 Slim `main.py` into thin bridge (`DaemonBridge` + `Plugin`): async subprocess stdio bridge, `decky.emit` / `callable` forwarding, watchdog, persisted settings (live updates, no env-var restarts), last-resort CDP `force_close` cleanup.
-- ☐ 2.4 Deliver icons as PNG data URIs (alpha preserved) and thumbnails as JPEG q80 base64 data URIs (cached per appid; incremental `thumb` events).
+- ☑ 2.2 Define line-delimited JSON protocol (Section 4.1) over stdin/stdout (Floater pattern).
+- ☑ 2.3 Slim `main.py` into thin bridge (`DaemonBridge` + `Plugin`): async subprocess stdio bridge, `decky.emit` / `callable` forwarding, watchdog, persisted settings (live updates, no env-var restarts), last-resort CDP `force_close` cleanup.
+- ☑ 2.4 Deliver icons as PNG data URIs (alpha preserved) and thumbnails as JPEG q80 base64 data URIs (cached per appid; incremental `thumb` events).
 
 Frontend
-- ☐ 2.5 `src/types.ts`, `src/i18n.ts`, and `src/steam/overlay.ts` (thin facade: paired add/remove for state `2`, mandatory `FocusNavController.SetCatchAllGamepadInput` isolation passing `STEAM_GUIDE (27)` / `STEAM_QUICK_MENU (28)` through after closing, idempotent cleanup, feature detection, `SteamClient.*` / `MenuStore` helpers).
-- ☐ 2.6 `src/hooks/useOverlaySession.ts` + overlay root registered via `routerHook.addGlobalComponent` in minimal `src/index.tsx` (mount-on-open per S5).
-- ☐ 2.7 `src/components/SwitcherOverlay.tsx`: `thumbs` and `list` layouts, selection state, mode hint (alt/sticky/touch), empty state — **faithful to v0.2.5 visual layout** (`switcher-thumbs.png` / `switcher-list.png`) with translucent CSS `backdrop-filter: blur(12px)` backdrop and strict viewport-relative sizing (`max-height` fitting `1280×800` and `1280×720` with footer space reserved).
-- ☐ 2.8 Extract `src/components/SettingsPanel.tsx` from `src/index.tsx` (live updates, feature-missing warning if Overlay API unavailable).
-- ☐ 2.9 Interaction: touch/mouse/wheel, scroll, two-tap close (`X` → ✓), backdrop tap cancels.
-- ☐ 2.10 Steam actions: direct `SetRunningApp` on commit, `TerminateApp` on close, cleanup in `onDismount`.
-- ☐ 2.11 All 6 mandatory failsafes (Section 7, including `catchAllHandle.Unregister()`) implemented and tested.
+- ☑ 2.5 `src/types.ts`, `src/i18n.ts`, and `src/steam/overlay.ts` (thin facade: paired add/remove for state `2`, mandatory `FocusNavController.SetCatchAllGamepadInput` isolation passing `STEAM_GUIDE (27)` / `STEAM_QUICK_MENU (28)` through after closing, idempotent cleanup, feature detection, `SteamClient.*` / `MenuStore` helpers).
+- ☑ 2.6 `src/hooks/useOverlaySession.ts` + overlay root registered via `routerHook.addGlobalComponent` in minimal `src/index.tsx` (mount-on-open per S5).
+- ☑ 2.7 `src/components/SwitcherOverlay.tsx`: `thumbs` and `list` layouts, selection state, mode hint (alt/sticky/touch), empty state — **faithful to v0.2.5 visual layout** (`switcher-thumbs.png` / `switcher-list.png`) with translucent CSS `backdrop-filter: blur(12px)` backdrop and strict viewport-relative sizing (`max-height` fitting `1280×800` and `1280×720` with footer space reserved).
+- ☑ 2.8 Extract `src/components/SettingsPanel.tsx` from `src/index.tsx` (live updates, feature-missing warning if Overlay API unavailable).
+- ☑ 2.9 Interaction: touch/mouse/wheel, scroll, two-tap close (`X` → ✓), backdrop tap cancels.
+- ☑ 2.10 Steam actions: direct `SetRunningApp` on commit, `TerminateApp` on close, cleanup in `onDismount`.
+- ☑ 2.11 All 6 mandatory failsafes (Section 7, including `catchAllHandle.Unregister()`) implemented and tested.
 
 Validation
 - ☐ 2.12 Manual checklist: quick-tap Alt+Tab, held Alt+Tab, Shift+Tab, Super, edge gesture, middle-button hold, Esc, 1 app, 0 apps, 10+ apps (scroll), app closing mid-session.
-- ☐ 2.13 Focused commits per block (daemon, bridge, frontend, failsafes).
+- ☑ 2.13 Focused commits per block (daemon, bridge, frontend, failsafes).
 
 ### Phase 3 — Full Parity
 - ☐ 3.1 `src/components/FooterBar.tsx`: clock (`Date`/`Intl`, PT/EN) + battery (`RegisterForBatteryStateChanges`).
