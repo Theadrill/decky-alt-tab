@@ -1,231 +1,227 @@
+"""Alt+Tab Switcher — Decky backend bridge for headless overlay daemon.
+
+Spawns `/usr/bin/python3 -u -m daemon` (which has python-evdev and PyGObject)
+and bridges line-delimited JSON events/commands between the daemon and the
+React Overlay frontend via `decky.emit` / `callable`.
+"""
+import asyncio
+import base64
+import glob
+import http.client
 import json
 import os
-import subprocess
-import sys
+import socket
+import struct
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 
 import decky
 
-# Alt+Tab Switcher — backend daemon manager.
-#
-# The switcher itself (alttab_daemon.py) needs python-evdev, tkinter and
-# PyGObject/GdkPixbuf, which the Decky loader interpreter does not ship.
-# The backend therefore manages it as a subprocess of the system python3
-# (/usr/bin/python3 on SteamOS), which has all of those. The daemon:
-#  - listens to physical keyboards via evdev (read-only, no grabbing);
-#  - owns a fullscreen X11 window on the apps display carrying a fake
-#    STEAM_GAME appid, so gamescope lists it as focusable;
-#  - Alt+Tab prepends that appid to GAMESCOPECTRL_BASELAYER_APPID, which
-#    makes gamescope paint our window (the same mechanism the Steam
-#    client uses to switch apps in SteamControlled mode);
-#  - thumbnails are snapshots via XGetImage; icons come from
-#    _NET_WM_ICON, the Steam library cache, the icon theme, or the
-#    shortcuts.vdf icon field matched by process exe.
-# Stopping the daemon (terminate) runs its cleanup handler, which
-# restores the previous BASELAYER order.
-#
-# Settings (persisted in the plugin settings dir):
-#  - enabled:   master toggle for the daemon;
-#  - layout:    "thumbs" (thumbnail grid) or "list" (icon+name rows);
-#  - thumb_ttl: seconds before re-taking an app's thumbnail (per-app
-#               timer; only used in thumbs layout);
-#  - gesture:   touchscreen edge gesture that opens the switcher:
-#               "bottom" (swipe up from bottom-center edge, Android/
-#               iOS-style home gesture), "top" (swipe down from
-#               top-center), "corners-swipe", "corners-tap", "off";
-#  - zone_px:    height/size in pixels of the edge/corner activation
-#               area where the gesture is born (the travel distance
-#               inside it is fixed in the daemon). Bigger = easier
-#               to trigger;
-#  - menu_gestures: left/right-center edge swipes open the Steam
-#               (main) menu / Quick Access menu via the SteamUI
-#               MenuStore over CDP (see alttab_daemon.cdp_open_menu).
-#               Needs read access to the FTS3528 evdev node (see the
-#               udev rule in the repo README); without it the daemon
-#               logs the failure and the gesture simply stays inert;
-#  - footer:    fixed info bar at the bottom of the screen
-#               (current date/time + battery/volume/bluetooth widgets);
-#  - theme:     color theme for the switcher window only: "steam"
-#               follows the Steam/CSS-Loader palette (default), or a
-#               built-in preset (midnight/green/purple/amber/contrast);
-#  - theme_override: when true and a preset is selected, the preset
-#               replaces the sampled external palette entirely; when
-#               false, sampled Steam/CSS-Loader colors win over the
-#               preset base.
-# Changing layout/ttl/gesture restarts the daemon with the new env vars.
+VALID_LAYOUTS = ("list", "thumbs")
+VALID_GESTURES = ("off", "bottom", "top", "corners-swipe", "corners-tap")
+VALID_THEMES = ("steam", "midnight", "green", "purple", "amber", "contrast")
+
+DEFAULT_SETTINGS = {
+    "enabled": True,
+    "layout": "thumbs",
+    "thumb_ttl": 300,
+    "gesture": "bottom",
+    "zone_px": 50,
+    "zone_w_px": 480,
+    "menu_gestures": True,
+    "footer": True,
+    "theme": "steam",
+    "theme_override": True,
+    "lang": "en",
+}
 
 
-class _DaemonManager:
+def _cdp_force_cleanup(timeout=2.0):
+    """Last-resort Failsafe #5/#6: invoke window.__alttabOverlayCleanup() via Steam CDP."""
+    sock = None
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", 8080, timeout=timeout)
+        conn.request("GET", "/json/list")
+        targets = json.loads(conn.getresponse().read().decode("utf-8", "ignore"))
+        conn.close()
+        target = next((t for t in targets if "SharedJSContext" in (t.get("title") or "") and t.get("webSocketDebuggerUrl")), None)
+        if not target:
+            return
+        u = urllib.parse.urlparse(target["webSocketDebuggerUrl"])
+        path = u.path + (("?" + u.query) if u.query else "")
+        sock = socket.create_connection((u.hostname or "127.0.0.1", u.port or 8080), timeout=timeout)
+        sock.settimeout(timeout)
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {u.hostname or '127.0.0.1'}:{u.port or 8080}\r\n"
+            "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        )
+        sock.sendall(req.encode("ascii"))
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                return
+            buf += chunk
+
+        expr = "(()=>{try{if(typeof window.__alttabOverlayCleanup==='function'){window.__alttabOverlayCleanup();return 'cleaned';}}catch(e){}return 'noop';})()"
+        payload = json.dumps({"id": 1, "method": "Runtime.evaluate", "params": {"expression": expr, "returnByValue": True}}).encode("utf-8")
+        mask = os.urandom(4)
+        header = bytearray([0x81])
+        ln = len(payload)
+        if ln < 126:
+            header.append(0x80 | ln)
+        elif ln < 65536:
+            header.extend([0x80 | 126, (ln >> 8) & 0xFF, ln & 0xFF])
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", ln))
+        header.extend(mask)
+        sock.sendall(bytes(header) + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+        sock.recv(4096)
+    except Exception as e:
+        decky.logger.debug("CDP force cleanup skipped/failed: %s", e)
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+
+class DaemonBridge:
+    """Owns plugin settings, headless daemon process lifecycle, and stdio JSON-lines IPC."""
+
     def __init__(self):
         self.proc = None
-        self.enabled = False
-        self.layout = "thumbs"
-        self.thumb_ttl = 300
-        self.gesture = "bottom"
-        self.zone_px = 50
-        self.zone_w_px = 480
-        self.menu_gestures = True
-        self.footer = True
-        self.theme = "steam"
-        self.theme_override = True
-        self.lang = "en"
-        self.last_error = ""
+        self._reader_task = None
+        self._stderr_task = None
+        self._watchdog_task = None
+        self._write_lock = asyncio.Lock()
+        self._overlay_open = False
+        self._stopping = False
         self._last_start = 0.0
-        self._watchdog_started = False
+        self.last_error = ""
+        self.settings = dict(DEFAULT_SETTINGS)
+
         try:
-            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "package.json")) as f:
-                self.version = str(json.load(f).get("version") or "dev")
+            pkg = Path(__file__).resolve().parent / "package.json"
+            self.version = str(json.loads(pkg.read_text(encoding="utf-8")).get("version") or "dev")
         except Exception:
             self.version = "dev"
 
-    # -- settings persistence (plugin settings dir, per Decky conventions) --
+    # -- paths & persistence -------------------------------------------------
     def _settings_dir(self):
-        base = getattr(decky, "DECKY_PLUGIN_SETTINGS_DIR", None) or os.path.expanduser(
-            "~/.config/decky-alt-tab"
-        )
+        base = getattr(decky, "DECKY_PLUGIN_SETTINGS_DIR", None) or os.path.expanduser("~/.config/decky-alt-tab")
         os.makedirs(base, exist_ok=True)
         return base
+
+    def _runtime_dir(self):
+        base = getattr(decky, "DECKY_PLUGIN_RUNTIME_DIR", None) or self._settings_dir()
+        os.makedirs(base, exist_ok=True)
+        return base
+
+    def _plugin_dir(self):
+        return str(Path(__file__).resolve().parent)
 
     def _settings_path(self):
         return os.path.join(self._settings_dir(), "settings.json")
 
-    def _load_settings(self):
-        s = {"enabled": True, "layout": "thumbs", "thumb_ttl": 300, "gesture": "bottom", "zone_px": 50, "zone_w_px": 480, "menu_gestures": True, "footer": True, "theme": "steam", "theme_override": True, "lang": "en"}
-        try:
-            with open(self._settings_path()) as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                for k in s:
-                    if k in data:
-                        s[k] = data[k]
-        except Exception:
-            pass
-        self.enabled = bool(s["enabled"])
-        self.layout = s["layout"] if s["layout"] in ("list", "thumbs") else "thumbs"
-        try:
-            self.thumb_ttl = max(0, int(s["thumb_ttl"]))
-        except Exception:
-            self.thumb_ttl = 300
-        if s["gesture"] in ("off", "bottom", "top", "corners-swipe", "corners-tap"):
-            self.gesture = s["gesture"]
-        else:
-            self.gesture = "bottom"
-        try:
-            self.zone_px = max(40, min(260, int(s["zone_px"])))
-        except Exception:
-            self.zone_px = 50
-        try:
-            self.zone_w_px = max(240, min(1280, int(s.get("zone_w_px", 480))))
-        except Exception:
-            self.zone_w_px = 480
-        self.menu_gestures = bool(s["menu_gestures"])
-        self.footer = bool(s["footer"])
-        self.theme = s["theme"] if s["theme"] in ("steam", "midnight", "green", "purple", "amber", "contrast") else "steam"
-        self.theme_override = bool(s["theme_override"])
-        self.lang = "pt" if str(s.get("lang", "en")).lower().startswith("pt") else "en"
-        return s
-
-    def _save_settings(self):
-        try:
-            with open(self._settings_path(), "w") as f:
-                json.dump(
-                    {
-                        "enabled": bool(self.enabled),
-                        "layout": self.layout,
-                        "thumb_ttl": int(self.thumb_ttl),
-                        "gesture": self.gesture,
-                        "zone_px": int(self.zone_px),
-                        "zone_w_px": int(self.zone_w_px),
-                        "menu_gestures": bool(self.menu_gestures),
-                        "footer": bool(self.footer),
-                        "theme": self.theme,
-                        "theme_override": bool(self.theme_override),
-                        "lang": self.lang,
-                    },
-                    f,
-                )
-        except Exception:
-            pass
-
-    # -- daemon location -----------------------------------------------------
-    def _daemon_path(self):
-        cands = []
-        try:
-            cands.append(os.path.dirname(os.path.abspath(__file__)))
-        except Exception:
-            pass
-        for attr in ("DECKY_PLUGIN_DIR",):
-            v = getattr(decky, attr, None)
-            if v:
-                cands.append(v)
-        cands.append("/home/deck/homebrew/plugins/decky-alt-tab")
-        for c in cands:
-            p = os.path.join(c, "alttab_daemon.py")
-            if os.path.exists(p):
-                return p
-        return os.path.join(cands[0], "alttab_daemon.py") if cands else "alttab_daemon.py"
-
     def _log_path(self):
         return os.path.join(self._settings_dir(), "alttab-daemon.log")
 
-    def _running(self):
-        return bool(self.proc is not None and self.proc.poll() is None)
+    def _normalize_settings(self, raw):
+        s = dict(self.settings)
+        if isinstance(raw, dict):
+            if "enabled" in raw:
+                s["enabled"] = bool(raw["enabled"])
+            if raw.get("layout") in VALID_LAYOUTS:
+                s["layout"] = raw["layout"]
+            if "thumb_ttl" in raw:
+                try:
+                    s["thumb_ttl"] = max(0, int(raw["thumb_ttl"]))
+                except (TypeError, ValueError):
+                    pass
+            if raw.get("gesture") in VALID_GESTURES:
+                s["gesture"] = raw["gesture"]
+            if "zone_px" in raw:
+                try:
+                    s["zone_px"] = max(40, min(260, int(raw["zone_px"])))
+                except (TypeError, ValueError):
+                    pass
+            if "zone_w_px" in raw:
+                try:
+                    s["zone_w_px"] = max(240, min(1280, int(raw["zone_w_px"])))
+                except (TypeError, ValueError):
+                    pass
+            if "menu_gestures" in raw:
+                s["menu_gestures"] = bool(raw["menu_gestures"])
+            if "footer" in raw:
+                s["footer"] = bool(raw["footer"])
+            if raw.get("theme") in VALID_THEMES:
+                s["theme"] = raw["theme"]
+            if "theme_override" in raw:
+                s["theme_override"] = bool(raw["theme_override"])
+            if "lang" in raw:
+                s["lang"] = "pt" if str(raw["lang"]).lower().startswith("pt") else "en"
+        return s
 
-    def _touch_ok(self):
-        # True when we can read the FTS3528 touchscreen evdev node
-        # (udev rule from the README makes it group "deck"). Node
-        # numbers vary between boots, so match by sysfs device name.
-        import glob as _glob
+    def load_settings(self):
+        try:
+            data = json.loads(Path(self._settings_path()).read_text(encoding="utf-8"))
+            self.settings = self._normalize_settings(data)
+        except Exception:
+            self.settings = dict(DEFAULT_SETTINGS)
 
-        for path in _glob.glob("/dev/input/event[0-9]*"):
+    def save_settings(self):
+        try:
+            tmp = Path(self._settings_path() + ".tmp")
+            tmp.write_text(json.dumps(self.settings, indent=2), encoding="utf-8")
+            tmp.replace(self._settings_path())
+        except OSError as e:
+            decky.logger.warning("failed saving settings: %s", e)
+
+    # -- touchscreen rule check & installer ----------------------------------
+    @staticmethod
+    def _touch_ok():
+        for path in glob.glob("/dev/input/event[0-9]*"):
             try:
-                # The sysfs name lives at <eventN>/device/name
-                # (= the input device's name). Resolve through
-                # /sys/class/input/<node>: /dev/input/<node> is a
-                # device node, not a symlink, so realpath() on it
-                # returns itself and sibling lookups miss.
-                base = os.path.realpath(os.path.join(
-                    "/sys/class/input", os.path.basename(path)))
+                base = os.path.realpath(os.path.join("/sys/class/input", os.path.basename(path)))
                 name = ""
-                for cand in (os.path.join(base, "device", "name"),
-                             os.path.join(os.path.dirname(base), "name")):
+                for cand in (os.path.join(base, "device", "name"), os.path.join(os.path.dirname(base), "name")):
                     try:
-                        with open(cand) as f:
+                        with open(cand, encoding="utf-8") as f:
                             name = f.read()
                         if name:
                             break
-                    except Exception:
+                    except OSError:
                         continue
                 if "FTS3528" in name and os.access(path, os.R_OK):
                     return True
-            except Exception:
+            except OSError:
                 continue
         return False
 
-    # -- touch installer launcher --------------------------------------------
-    def _desktop_dir(self):
+    @staticmethod
+    def _desktop_dir():
         xdg = os.environ.get("XDG_DESKTOP_DIR")
-        if xdg:
-            return Path(xdg).expanduser()
-        return Path.home() / "Desktop"
+        return Path(xdg).expanduser() if xdg else (Path.home() / "Desktop")
 
     def _touch_installer_path(self):
         return self._desktop_dir() / "GestureMode.desktop"
 
     def create_touch_installer(self):
-        """Write ~/Desktop/GestureMode.desktop (a user-level file only).
-        Nothing privileged happens here: the launcher opens Konsole in
-        Desktop Mode, where its script installs the bundled udev rule
-        with sudo. The launcher is kept after success so it can simply
-        be re-run if a SteamOS update drops the rule again."""
         script = Path(__file__).resolve().parent / "install_touch_gestures.sh"
         if not script.is_file():
             raise FileNotFoundError(f"installer script missing: {script}")
         desktop = self._desktop_dir()
         desktop.mkdir(parents=True, exist_ok=True)
-        if self.lang == "pt":
+        lang = self.settings["lang"]
+        if lang == "pt":
             name = "Ativar gestos de toque (Alt+Tab)"
             comment = "Reinstala a permissão da tela de toque. Execute de novo se uma atualização quebrar os gestos."
         else:
@@ -236,8 +232,7 @@ class _DaemonManager:
             "Type=Application\n"
             f"Name={name}\n"
             f"Comment={comment}\n"
-            "Exec=/usr/bin/konsole -e /bin/bash "
-            f'"{script}" {self.lang}\n'
+            f'Exec=/usr/bin/konsole -e /bin/bash "{script}" {lang}\n'
             "Icon=steamdeck-gaming-return\n"
             "Terminal=false\n"
             "Categories=Utility;\n"
@@ -251,200 +246,284 @@ class _DaemonManager:
             script.chmod(0o755)
         except OSError:
             pass
-        decky.logger.info("touch installer launcher created: %s", target)
+        decky.logger.info("touch installer created: %s", target)
 
-    # -- lifecycle ------------------------------------------------------------
-    def _watchdog(self):
-        # Respawn the daemon if it died while enabled (e.g. it was
-        # spawned at boot before the session display existed).
-        # Without this, recovery only happened opportunistically
-        # from status() -- i.e. when the user opened the plugin
-        # menu -- or via a manual off/on toggle.
-        while True:
-            time.sleep(5)
-            try:
-                if self.enabled and not self._running() \
-                        and time.time() - self._last_start > 10:
-                    decky.logger.warning(
-                        "Alt+Tab Switcher watchdog: daemon not running; restarting")
-                    self.start()
-            except Exception as e:
-                decky.logger.warning("Alt+Tab Switcher watchdog error: %s", e)
+    # -- daemon lifecycle & IPC ----------------------------------------------
+    def _running(self):
+        return self.proc is not None and self.proc.returncode is None
 
-    def start(self):
-        if not self._watchdog_started:
-            self._watchdog_started = True
-            threading.Thread(target=self._watchdog, daemon=True).start()
+    async def start(self):
+        self._stopping = False
+        if self._watchdog_task is None or self._watchdog_task.done():
+            self._watchdog_task = asyncio.create_task(self._watchdog())
         if self._running():
-            self.enabled = True
+            self.settings["enabled"] = True
             return
-        py = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
-        daemon = self._daemon_path()
+        py = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else "python3"
+        plugin_dir = self._plugin_dir()
         env = dict(os.environ)
-        # Drop PyInstaller's loader paths so system /usr/bin/python3 loads
-        # shared OS libraries from /usr/lib instead of private copies in /tmp/_MEI*.
         env.pop("LD_LIBRARY_PATH", None)
         env.pop("LD_PRELOAD", None)
+        env["PYTHONPATH"] = plugin_dir
         env["ALTTAB_LOG"] = self._log_path()
-        env["ALTTAB_LAYOUT"] = self.layout
-        env["ALTTAB_THUMB_TTL"] = str(int(self.thumb_ttl))
-        env["ALTTAB_GESTURE"] = self.gesture
-        env["ALTTAB_ZONE_PX"] = str(int(self.zone_px))
-        env["ALTTAB_ZONE_W_PX"] = str(int(self.zone_w_px))
-        env["ALTTAB_MENU_GESTURES"] = "1" if self.menu_gestures else "0"
-        env["ALTTAB_FOOTER"] = "1" if self.footer else "0"
-        env["ALTTAB_THEME"] = self.theme
-        env["ALTTAB_THEME_OVERRIDE"] = "1" if self.theme_override else "0"
-        env["ALTTAB_LANG"] = self.lang
+        env["ALTTAB_CACHE_DIR"] = os.path.join(self._runtime_dir(), "cache")
         env.setdefault("HOME", "/home/deck")
         xauth = "/home/deck/.Xauthority"
         if os.path.exists(xauth):
             env["XAUTHORITY"] = xauth
         try:
-            with open(self._log_path(), "a", buffering=1) as logf:
-                self.proc = subprocess.Popen(
-                    [py, daemon],
-                    stdout=subprocess.DEVNULL,
-                    stderr=logf,
-                    env=env,
-                    cwd=os.path.dirname(daemon) or None,
-                    start_new_session=True,
-                )
-            self.enabled = True
-            self.last_error = ""
-            self._last_start = time.time()
-            self._save_settings()
-            decky.logger.info(
-                "Alt+Tab Switcher daemon started (pid %s, layout=%s ttl=%s gesture=%s zone=%s zone_w=%s menus=%s footer=%s theme=%s override=%s)",
-                self.proc.pid,
-                self.layout,
-                self.thumb_ttl,
-                self.gesture,
-                self.zone_px,
-                self.zone_w_px,
-                self.menu_gestures,
-                self.footer,
-                self.theme,
-                self.theme_override,
+            self.proc = await asyncio.create_subprocess_exec(
+                py, "-u", "-m", "daemon",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+                cwd=plugin_dir,
+                start_new_session=True,
+                limit=4 * 1024 * 1024,
             )
+            self._last_start = time.time()
+            self.last_error = ""
+            self.settings["enabled"] = True
+            self.save_settings()
+            self._reader_task = asyncio.create_task(self._read_stdout())
+            self._stderr_task = asyncio.create_task(self._read_stderr())
+            await self.send_settings()
+            decky.logger.info("Alt+Tab Switcher headless daemon started (pid %s)", self.proc.pid)
         except Exception as e:
             self.last_error = str(e)
-            decky.logger.warning("Alt+Tab Switcher daemon start failed: %s", e)
+            decky.logger.error("Alt+Tab Switcher daemon start failed: %s", e)
 
-    def stop(self, save_pref=True):
-        self.enabled = False
+    async def stop(self, save_pref=True):
+        self._stopping = True
         if save_pref:
-            self._save_settings()
-        if self._running():
+            self.settings["enabled"] = False
+            self.save_settings()
+        if self._overlay_open:
+            self._overlay_open = False
+            threading.Thread(target=_cdp_force_cleanup, daemon=True).start()
+        proc = self.proc
+        self.proc = None
+        if proc is not None and proc.returncode is None:
             try:
-                self.proc.terminate()
-                # Stay well under the loader's 5s stop budget: if it
-                # SIGKILLs this backend first, the daemon is orphaned
-                # (its Tk main loop may not process SIGTERM promptly).
-                self.proc.wait(timeout=3)
+                if proc.stdin and not proc.stdin.is_closing():
+                    proc.stdin.close()
+                proc.terminate()
+                await asyncio.wait_for(proc.wait(), timeout=3)
             except Exception:
                 try:
-                    self.proc.kill()
+                    proc.kill()
+                    await proc.wait()
                 except Exception:
                     pass
-        self.proc = None
-        decky.logger.info("Alt+Tab Switcher daemon stopped")
+        for task in (self._reader_task, self._stderr_task):
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
+        self._reader_task = None
+        self._stderr_task = None
+        decky.logger.info("Alt+Tab Switcher headless daemon stopped")
 
-    def restart(self):
-        was_enabled = self.enabled
-        self.stop(save_pref=False)
-        self.enabled = was_enabled
-        if was_enabled:
-            self.start()
+    async def shutdown(self):
+        if self._watchdog_task is not None and not self._watchdog_task.done():
+            self._watchdog_task.cancel()
+            try:
+                await self._watchdog_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        await self.stop(save_pref=False)
+
+    async def _watchdog(self):
+        while True:
+            await asyncio.sleep(5)
+            if self._stopping:
+                continue
+            if self.settings["enabled"] and not self._running() and (time.time() - self._last_start) > 10:
+                decky.logger.warning("Alt+Tab Switcher daemon exited; restarting")
+                await self.start()
+
+    async def send_cmd(self, cmd):
+        if not self._running() or self.proc.stdin is None:
+            return False
+        raw = (json.dumps(cmd, separators=(",", ":")) + "\n").encode("utf-8")
+        try:
+            async with self._write_lock:
+                self.proc.stdin.write(raw)
+                await self.proc.stdin.drain()
+            return True
+        except Exception as e:
+            decky.logger.warning("failed sending cmd %s: %s", cmd.get("cmd"), e)
+            return False
+
+    async def send_settings(self):
+        s = self.settings
+        await self.send_cmd({
+            "cmd": "set_settings",
+            "layout": s["layout"],
+            "thumb_ttl": s["thumb_ttl"],
+            "gesture": s["gesture"],
+            "zone_px": s["zone_px"],
+            "zone_w_px": s["zone_w_px"],
+            "menu_gestures": s["menu_gestures"],
+        })
+
+    async def _read_stdout(self):
+        proc = self.proc
+        if proc is None or proc.stdout is None:
+            return
+        try:
+            async for raw in proc.stdout:
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    decky.logger.warning("invalid daemon stdout: %s", line[:180])
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                etype = event.get("type")
+                if etype == "open":
+                    self._overlay_open = True
+                elif etype == "close":
+                    self._overlay_open = False
+                elif etype == "force_close":
+                    self._overlay_open = False
+                    threading.Thread(target=_cdp_force_cleanup, daemon=True).start()
+                try:
+                    await decky.emit("alttab_event", event)
+                except Exception as e:
+                    decky.logger.debug("emit failed for %s: %s", etype, e)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            decky.logger.warning("daemon stdout reader ended: %s", e)
+
+    async def _read_stderr(self):
+        proc = self.proc
+        if proc is None or proc.stderr is None:
+            return
+        try:
+            async for raw in proc.stderr:
+                decky.logger.info("daemon: %s", raw.decode("utf-8", errors="replace").rstrip())
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
 
     def status(self):
-        # Opportunistic restart if the daemon died while enabled
-        # (throttled to one attempt per 10s).
-        if self.enabled and not self._running() and time.time() - self._last_start > 10:
-            decky.logger.warning("Alt+Tab Switcher daemon not running; restarting")
-            self.start()
-        running = self._running()
+        s = self.settings
         return {
             "version": self.version,
-            "enabled": self.enabled,
-            "running": running,
-            "pid": self.proc.pid if running else 0,
-            "layout": self.layout,
-            "thumb_ttl": int(self.thumb_ttl),
-            "gesture": self.gesture,
-            "zone_px": int(self.zone_px),
-            "zone_w_px": int(self.zone_w_px),
-            "menu_gestures": bool(self.menu_gestures),
-            "footer": bool(self.footer),
-            "theme": self.theme,
-            "theme_override": bool(self.theme_override),
-            "lang": self.lang,
+            "enabled": bool(s["enabled"]),
+            "running": self._running(),
+            "pid": self.proc.pid if self._running() else 0,
+            "layout": s["layout"],
+            "thumb_ttl": int(s["thumb_ttl"]),
+            "gesture": s["gesture"],
+            "zone_px": int(s["zone_px"]),
+            "zone_w_px": int(s["zone_w_px"]),
+            "menu_gestures": bool(s["menu_gestures"]),
+            "footer": bool(s["footer"]),
+            "theme": s["theme"],
+            "theme_override": bool(s["theme_override"]),
+            "lang": s["lang"],
             "touch_ok": self._touch_ok(),
             "touch_installer": self._touch_installer_path().is_file(),
             "error": self.last_error,
         }
 
 
-_manager = _DaemonManager()
+_bridge = DaemonBridge()
 
 
 class Plugin:
     async def _main(self):
-        _manager._load_settings()
-        if _manager.enabled:
-            _manager.start()
-        decky.logger.info("Alt+Tab Switcher backend ready.")
+        _bridge.load_settings()
+        if _bridge.settings["enabled"]:
+            await _bridge.start()
+        decky.logger.info("Alt+Tab Switcher backend ready (v%s).", _bridge.version)
 
     async def _unload(self):
-        # Do not persist "disabled" here: loader restarts (updates,
-        # reboots) must not flip the user's saved preference off.
-        _manager.stop(save_pref=False)
+        await _bridge.shutdown()
 
     async def _uninstall(self):
-        _manager.stop(save_pref=False)
+        await _bridge.shutdown()
 
     async def get_status(self):
-        return _manager.status()
+        return _bridge.status()
 
     async def create_touch_installer(self):
         try:
-            _manager.create_touch_installer()
+            _bridge.create_touch_installer()
         except Exception as e:
             decky.logger.warning("touch installer creation failed: %s", e)
-            _manager.last_error = f"touch installer: {e}"
-        return _manager.status()
+            _bridge.last_error = f"touch installer: {e}"
+        return _bridge.status()
 
     async def set_enabled(self, enabled: bool):
         if enabled:
-            _manager.start()
+            await _bridge.start()
         else:
-            _manager.stop()
-        return _manager.status()
+            await _bridge.stop(save_pref=True)
+        return _bridge.status()
 
-    async def set_settings(self, layout: str, thumb_ttl: int, gesture: str = "bottom", zone_px: int = 50, menu_gestures: bool = True, lang: str = "en", footer: bool = True, theme: str = "steam", theme_override: bool = True, zone_w_px: int = 480):
-        if layout in ("list", "thumbs"):
-            _manager.layout = layout
-        try:
-            _manager.thumb_ttl = max(0, int(thumb_ttl))
-        except Exception:
-            pass
-        if gesture in ("off", "bottom", "top", "corners-swipe", "corners-tap"):
-            _manager.gesture = gesture
-        try:
-            _manager.zone_px = max(40, min(260, int(zone_px)))
-        except Exception:
-            pass
-        try:
-            _manager.zone_w_px = max(240, min(1280, int(zone_w_px)))
-        except Exception:
-            pass
-        _manager.menu_gestures = bool(menu_gestures)
-        _manager.footer = bool(footer)
-        if theme in ("steam", "midnight", "green", "purple", "amber", "contrast"):
-            _manager.theme = theme
-        _manager.theme_override = bool(theme_override)
-        _manager.lang = "pt" if str(lang).lower().startswith("pt") else "en"
-        _manager._save_settings()
-        if _manager.enabled:
-            _manager.restart()
-        return _manager.status()
+    async def set_settings(
+        self,
+        layout: str,
+        thumb_ttl: int,
+        gesture: str = "bottom",
+        zone_px: int = 50,
+        menu_gestures: bool = True,
+        lang: str = "en",
+        footer: bool = True,
+        theme: str = "steam",
+        theme_override: bool = True,
+        zone_w_px: int = 480,
+    ):
+        _bridge.settings = _bridge._normalize_settings({
+            "layout": layout,
+            "thumb_ttl": thumb_ttl,
+            "gesture": gesture,
+            "zone_px": zone_px,
+            "zone_w_px": zone_w_px,
+            "menu_gestures": menu_gestures,
+            "lang": lang,
+            "footer": footer,
+            "theme": theme,
+            "theme_override": theme_override,
+        })
+        _bridge.save_settings()
+        await _bridge.send_settings()
+        return _bridge.status()
+
+    async def overlay_commit(self, appid: str = ""):
+        await _bridge.send_cmd({"cmd": "commit", "appid": appid})
+        _bridge._overlay_open = False
+        return {"ok": True}
+
+    async def overlay_cancel(self):
+        await _bridge.send_cmd({"cmd": "cancel"})
+        _bridge._overlay_open = False
+        return {"ok": True}
+
+    async def overlay_select(self, index: int):
+        await _bridge.send_cmd({"cmd": "select", "index": int(index)})
+        return {"ok": True}
+
+    async def overlay_close_app(self, appid: str):
+        await _bridge.send_cmd({"cmd": "close_app", "appid": str(appid)})
+        return {"ok": True}
+
+    async def overlay_state(self, is_open: bool):
+        _bridge._overlay_open = bool(is_open)
+        await _bridge.send_cmd({"cmd": "overlay_state", "open": bool(is_open)})
+        return {"ok": True}
+
+    async def overlay_get_apps(self):
+        await _bridge.send_cmd({"cmd": "get_apps"})
+        return {"ok": True}
