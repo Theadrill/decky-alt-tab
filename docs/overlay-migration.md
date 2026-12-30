@@ -136,7 +136,7 @@ Target structure:
   - `daemon/input_evdev.py` — `InputMonitor`: keyboard (`Alt+Tab`, `Super`, nav keys), mouse middle-hold, touchscreen gestures, netlink hot-plug.
   - `daemon/media.py` — icon resolution (PNG alpha data URIs) & JPEG q80 thumbnail cache + `ThumbRefresher`.
   - `daemon/session.py` — `SessionController` state machine (120 ms tolerance, quick-tap, sticky mode, commit/cancel, `force_close` Esc guard).
-  - `daemon/bluetooth.py` — thin `bluetoothctl` wrapper (added in Phase 3).
+  - `daemon/system_io.py` — async `bluetoothctl` + PipeWire/PulseAudio mute/stream-metadata wrapper (added in Phase 3).
   - `daemon/server.py` + `daemon/__main__.py` — flock single-instance, parent-pid watch, stdin/stdout JSON-lines loop.
 - `main.py` — thin Decky backend (`DaemonBridge` + `Plugin`): settings persistence, daemon spawn/watchdog, live stdin/stdout bridge (`decky.emit` / `callable`), touch installer launcher, last-resort CDP cleanup failsafe.
 - `src/` (React/TypeScript frontend):
@@ -262,19 +262,19 @@ Validation
 - ☑ 2.13 Focused commits per block (daemon, bridge, frontend, failsafes).
 
 ### Phase 3 — Full Parity
-- ☐ 3.1 `src/components/FooterBar.tsx`: clock (`Date`/`Intl`, PT/EN) + battery (`RegisterForBatteryStateChanges`).
-- ☐ 3.2 `src/components/CalendarPanel.tsx`: calendar flyout in React.
-- ☐ 3.3 `src/components/VolumePanel.tsx`: master + per-app volume via `SteamClient.System.Audio` push events.
-- ☐ 3.4 `src/components/WifiPanel.tsx`: Wi-Fi via `SteamClient.System.Network` (toggle radio, connect/disconnect, open Settings → Internet).
-- ☐ 3.5 `daemon/bluetooth.py` (`bluetoothctl`) + `src/components/BluetoothPanel.tsx`.
-- ☐ 3.6 Side `STEAM` / `OPTIONS` buttons (close switcher, call `MenuStore`).
-- ☐ 3.7 `src/themes.ts`: built-in color themes (Midnight/Green/Purple/Amber/High contrast) as CSS classes; `Steam` inherits CSS Loader; override toggle.
-- ☐ 3.8 PT/EN localization fully in `src/i18n.ts` (drop `ALTTAB_LANG`).
-- ☐ 3.9 **Live settings** (no daemon restart): layout, thumb TTL, gesture, zones, menu swipes, footer, theme.
-- ☐ 3.10 **Full-UI gamepad navigation** (D-pad/stick/A/B/X/Y across the *entire* Switcher UI: app cards/list, close X, footer bar, all flyout panels, sliders, and side STEAM/OPTIONS buttons) over `SetCatchAllGamepadInput` (Decision 2 & S7 finding).
-- ☐ 3.11 Touch haptics via `SteamClient.Input.TriggerSimpleHapticEvent`.
+- ☑ 3.1 `src/components/FooterBar.tsx`: clock (`Date`, PT/EN 24h/12h) + battery (`SystemPowerStore` + `RegisterForBatteryStateChanges`).
+- ☑ 3.2 `src/components/CalendarPanel.tsx`: calendar flyout in React (collapsible, prev/next month, Sunday-first 6×7 grid, today fill, selected ring).
+- ☑ 3.3 `src/components/VolumePanel.tsx`: master + per-app volume via `SteamClient.System.Audio` push events + `daemon/system_io.py` mute/metadata (`wpctl`/`pactl`).
+- ☑ 3.4 `src/components/WifiPanel.tsx`: Wi-Fi via `SystemNetworkStore` + `SteamClient.System.Network` (toggle radio, connect/disconnect, open Settings → Internet).
+- ☑ 3.5 `daemon/system_io.py` (`bluetoothctl` + audio mute/meta) + `src/components/BluetoothPanel.tsx`.
+- ☑ 3.6 Side `STEAM` / `OPTIONS` buttons (close switcher, call `MenuStore`).
+- ☑ 3.7 `src/themes.ts`: built-in color themes (Midnight/Green/Purple/Amber/High contrast); `Steam` inherits CSS Loader vars (including glass tokens); override toggle.
+- ☑ 3.8 PT/EN localization fully in `src/i18n.ts` (drop `ALTTAB_LANG`).
+- ☑ 3.9 **Live settings** (no daemon restart): layout, thumb TTL, gesture, zones, menu swipes, footer, theme, language (`alttab_settings` emit).
+- ☑ 3.10 **Full-UI gamepad navigation** (D-pad/A/B/X/OPTIONS across the *entire* Switcher UI: app cards/list, close X, footer bar, all flyout panels, sliders, and side STEAM/OPTIONS buttons) over `SetCatchAllGamepadInput` (Decision 2 & S7 finding).
+- ☑ 3.11 Touch haptics via `SteamClient.Input.TriggerSimpleHapticEvent`.
 - ☐ 3.12 Audit for dead code & unused deps; update `package.json` and `README.md`.
-- ☐ 3.13 Focused commits per feature.
+- ☑ 3.13 Focused commits per feature (local only on `overlay`).
 
 ### Phase 4 — Polish & Comparison
 - ☐ 4.1 Dock/undock, 720p/1080p scaling.
@@ -292,10 +292,10 @@ Validation
 
 | Metric | v0.2.5 (baseline) | v0.3.x (overlay) |
 |---|---|---|
-| Daemon RSS (idle) | 111 MB | _TBD_ |
-| Threads | 17 | _TBD_ |
-| CPU (idle) | ~1% | _TBD_ |
-| Open latency | _TBD_ | _TBD_ |
+| Daemon RSS (idle) | 111 MB | ~33.7 MB *(post-Phase 3 deploy; Phase 4 pending)* |
+| Threads | 17 | 11 *(post-Phase 3 deploy; Phase 4 pending)* |
+| CPU (idle) | ~1% | _TBD (Phase 4)_ |
+| Open latency | _TBD_ | ~12.8 ms median to 2nd rAF *(Spike S5; Phase 4 pending)* |
 | In-game FPS impact (open) | _TBD_ | _TBD_ |
 
 ## 11. Environment Notes
