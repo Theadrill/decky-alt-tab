@@ -1,45 +1,28 @@
 import type { CSSProperties, MouseEvent } from "react";
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { createPortal } from "react-dom";
 import { STR, resolveLocale, storedLocaleOverride } from "../i18n";
-import { getOverlayMountContainer } from "../steam/overlay";
-import type { OverlaySessionState } from "../types";
-
-// v0.2.5 faithful palette (matches docs/screenshots/switcher-thumbs.png & switcher-list.png).
-const PALETTE = {
-  backdrop: "rgba(10, 14, 22, 0.45)",
-  panel: "rgba(35, 38, 47, 0.94)",
-  panelEdge: "#4a5064",
-  card: "#1d2027",
-  cardSel: "#2c3140",
-  cardEdge: "#3a3f4d",
-  accent: "#6ea8ff",
-  textTitle: "#e8eaf0",
-  textName: "#c9cedb",
-  textSel: "#ffffff",
-  textMuted: "#8a90a3",
-  selRow: "#3b4a73",
-  closeBg: "#b3262e",
-  closeArmedBg: "#e5484d",
-};
-
-interface SwitcherOverlayProps {
-  session: OverlaySessionState | null;
-  armedCloseIdx: number | null;
-  onCommit: (appid?: string) => void;
-  onCancel: () => void;
-  onCloseApp: (index: number) => void;
-  onDisarmClose: () => void;
-}
+import { getOverlayMountContainer, getOverlayWindow } from "../steam/overlay";
+import { resolvePalette, withAlpha } from "../themes";
+import type { OverlaySessionControls } from "../hooks/useOverlaySession";
+import { BluetoothPanel } from "./BluetoothPanel";
+import { CalendarPanel } from "./CalendarPanel";
+import { FooterBar } from "./FooterBar";
+import { VolumePanel } from "./VolumePanel";
+import { WifiPanel } from "./WifiPanel";
 
 function CloseButton({
   armed,
   title,
+  closeBg,
+  closeArmedBg,
   onClick,
   style,
 }: {
   armed: boolean;
   title: string;
+  closeBg: string;
+  closeArmedBg: string;
   onClick: (ev: MouseEvent<HTMLButtonElement>) => void;
   style?: CSSProperties;
 }) {
@@ -72,7 +55,7 @@ function CloseButton({
           width: "32px",
           height: "32px",
           borderRadius: "999px",
-          background: armed ? PALETTE.closeArmedBg : PALETTE.closeBg,
+          background: armed ? closeArmedBg : closeBg,
           border: armed ? "2px solid #ffffff" : "2px solid transparent",
           color: "#ffffff",
           fontSize: "16px",
@@ -91,14 +74,69 @@ function CloseButton({
   );
 }
 
-export function SwitcherOverlay({
-  session,
-  armedCloseIdx,
-  onCommit,
-  onCancel,
-  onCloseApp,
-  onDisarmClose,
-}: SwitcherOverlayProps) {
+function SideMenuButton({
+  label,
+  side,
+  focused,
+  accent,
+  panelBg,
+  textColor,
+  onClick,
+}: {
+  label: string;
+  side: "left" | "right";
+  focused: boolean;
+  accent: string;
+  panelBg: string;
+  textColor: string;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={(ev) => {
+        ev.stopPropagation();
+        onClick();
+      }}
+      style={{
+        appearance: "none",
+        position: "fixed",
+        top: "50%",
+        [side]: "12px",
+        transform: "translateY(-50%)",
+        width: "104px",
+        height: "56px",
+        minWidth: 0,
+        minHeight: 0,
+        padding: 0,
+        margin: 0,
+        borderRadius: "6px",
+        border: focused ? "2px solid #ffffff" : `2px solid ${accent}`,
+        background: focused ? withAlpha(accent, 0.35) : panelBg,
+        color: textColor,
+        fontSize: "15px",
+        fontWeight: 700,
+        letterSpacing: "0.06em",
+        boxShadow: focused
+          ? `0 0 0 2px ${accent}, 0 10px 28px rgba(0,0,0,0.55)`
+          : "0 8px 24px rgba(0, 0, 0, 0.48)",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        cursor: "pointer",
+        outline: "none",
+        zIndex: 2147483641,
+        boxSizing: "border-box",
+      }}
+    >
+      {label}
+    </button>
+  );
+}
+
+export function SwitcherOverlay({ ctrl }: { ctrl: OverlaySessionControls }) {
+  const { session, settings, armedCloseIdx, activePanel, focusZone, footerIdx, panelIdx } =
+    ctrl;
   const itemRefs = useRef<Array<HTMLDivElement | null>>([]);
 
   useEffect(() => {
@@ -107,12 +145,24 @@ export function SwitcherOverlay({
     el?.scrollIntoView?.({ block: "nearest", behavior: "auto" });
   }, [session?.sessionId, session?.sel]);
 
+  const bw = getOverlayWindow();
+  const palette = useMemo(
+    () => resolvePalette(settings.theme, settings.theme_override, bw),
+    [settings.theme, settings.theme_override, session?.sessionId, bw],
+  );
+
   if (!session) return null;
 
   const container = getOverlayMountContainer();
   if (!container) return null;
 
-  const loc = resolveLocale(storedLocaleOverride());
+  const override = storedLocaleOverride();
+  const loc =
+    override === "en" || override === "pt"
+      ? override
+      : settings.lang === "pt" || settings.lang === "en"
+        ? settings.lang
+        : resolveLocale("auto");
   const t = STR[loc];
   const hint =
     session.mode === "touch"
@@ -125,6 +175,10 @@ export function SwitcherOverlay({
   const count = session.apps.length;
   const cols = Math.max(1, Math.min(count || 1, 5));
   const thumbsPanelW = Math.max(620, cols * 204 + (cols - 1) * 12 + 48);
+  const bottomPad = settings.footer ? 88 : 36;
+  const panelMaxH = settings.footer ? "calc(100vh - 156px)" : "calc(100vh - 96px)";
+  const appsFocused = focusZone === "apps";
+  const btConnectedCount = ctrl.btState.devices.filter((d) => d.connected).length;
 
   const renderPortal = window.SP_REACTDOM?.createPortal || createPortal;
 
@@ -132,7 +186,9 @@ export function SwitcherOverlay({
     <div
       id="alttab-switcher-overlay-root"
       onClick={(ev) => {
-        if (ev.target === ev.currentTarget) onCancel();
+        if (ev.target !== ev.currentTarget) return;
+        if (activePanel !== null) ctrl.closePanel();
+        else ctrl.cancel();
       }}
       style={{
         position: "fixed",
@@ -143,9 +199,9 @@ export function SwitcherOverlay({
         width: "100vw",
         height: "100vh",
         margin: 0,
-        padding: "24px 24px 56px 24px",
+        padding: `24px 132px ${bottomPad}px 132px`,
         zIndex: 2147483640,
-        background: PALETTE.backdrop,
+        background: palette.backdrop,
         backdropFilter: "blur(12px)",
         display: "flex",
         alignItems: "center",
@@ -156,13 +212,33 @@ export function SwitcherOverlay({
         boxSizing: "border-box",
       }}
     >
+      <SideMenuButton
+        label={t.btnSteam}
+        side="left"
+        focused={focusZone === "side-left"}
+        accent={palette.accent}
+        panelBg={palette.panel}
+        textColor={palette.textTitle}
+        onClick={() => ctrl.openMenuAndClose("MAIN")}
+      />
+
+      <SideMenuButton
+        label={t.btnOptions}
+        side="right"
+        focused={focusZone === "side-right"}
+        accent={palette.accent}
+        panelBg={palette.panel}
+        textColor={palette.textTitle}
+        onClick={() => ctrl.openMenuAndClose("QA")}
+      />
+
       {count === 0 ? (
         <div
           onClick={(ev) => ev.stopPropagation()}
           style={{
-            background: PALETTE.panel,
-            border: `3px solid ${PALETTE.panelEdge}`,
-            color: PALETTE.textMuted,
+            background: palette.panel,
+            border: `3px solid ${palette.panelEdge}`,
+            color: palette.textMuted,
             fontSize: "24px",
             padding: "40px 64px",
             boxShadow: "0 20px 60px rgba(0, 0, 0, 0.55)",
@@ -174,15 +250,16 @@ export function SwitcherOverlay({
         <div
           onClick={(ev) => {
             ev.stopPropagation();
-            if (armedCloseIdx !== null) onDisarmClose();
+            if (activePanel !== null) ctrl.closePanel();
+            else if (armedCloseIdx !== null) ctrl.disarmClose();
           }}
           style={{
-            background: PALETTE.panel,
-            border: `3px solid ${PALETTE.panelEdge}`,
+            background: palette.panel,
+            border: `3px solid ${palette.panelEdge}`,
             boxShadow: "0 20px 60px rgba(0, 0, 0, 0.55)",
             width: `${thumbsPanelW}px`,
-            maxWidth: "94vw",
-            maxHeight: "calc(100vh - 140px)",
+            maxWidth: "calc(100vw - 264px)",
+            maxHeight: panelMaxH,
             display: "flex",
             flexDirection: "column",
             boxSizing: "border-box",
@@ -199,7 +276,7 @@ export function SwitcherOverlay({
               height: "64px",
               padding: "0 24px",
               boxSizing: "border-box",
-              color: PALETTE.textTitle,
+              color: palette.textTitle,
               fontSize: "22px",
               fontWeight: 700,
               whiteSpace: "nowrap",
@@ -217,14 +294,14 @@ export function SwitcherOverlay({
               touchAction: "pan-y",
               padding: "18px 24px 20px 24px",
               display: "grid",
-              gridTemplateColumns: `repeat(${cols}, minmax(150px, 204px))`,
+              gridTemplateColumns: `repeat(${cols}, minmax(132px, 204px))`,
               gap: "12px",
               justifyContent: "center",
               boxSizing: "border-box",
             }}
           >
             {session.apps.map((app, idx) => {
-              const sel = idx === session.sel;
+              const sel = appsFocused && idx === session.sel;
               const armed = armedCloseIdx === idx;
               return (
                 <div
@@ -234,15 +311,15 @@ export function SwitcherOverlay({
                   }}
                   onClick={(ev) => {
                     ev.stopPropagation();
-                    onCommit(app.appid);
+                    ctrl.commit(app.appid);
                   }}
                   style={{
                     position: "relative",
                     height: "172px",
-                    background: sel ? PALETTE.cardSel : PALETTE.card,
+                    background: sel ? palette.cardSel : palette.card,
                     border: sel
-                      ? `3px solid ${PALETTE.accent}`
-                      : `1px solid ${PALETTE.cardEdge}`,
+                      ? `3px solid ${palette.accent}`
+                      : `1px solid ${palette.cardEdge}`,
                     boxSizing: "border-box",
                     padding: "10px 8px 8px 8px",
                     display: "flex",
@@ -290,7 +367,7 @@ export function SwitcherOverlay({
                         }}
                       />
                     ) : (
-                      <span style={{ color: PALETTE.textMuted, fontSize: "30px" }}>
+                      <span style={{ color: palette.textMuted, fontSize: "30px" }}>
                         {sel ? "▸" : "▫"}
                       </span>
                     )}
@@ -325,7 +402,7 @@ export function SwitcherOverlay({
                     )}
                     <span
                       style={{
-                        color: sel ? PALETTE.textSel : PALETTE.textName,
+                        color: sel ? palette.textSel : palette.textName,
                         fontSize: "16px",
                         whiteSpace: "nowrap",
                         overflow: "hidden",
@@ -340,9 +417,11 @@ export function SwitcherOverlay({
                     <CloseButton
                       armed={armed}
                       title={armed ? t.closeConfirm : t.closeApp}
+                      closeBg={palette.closeBg}
+                      closeArmedBg={palette.closeArmedBg}
                       onClick={(ev) => {
                         ev.stopPropagation();
-                        onCloseApp(idx);
+                        ctrl.closeApp(idx);
                       }}
                       style={{
                         position: "absolute",
@@ -361,15 +440,16 @@ export function SwitcherOverlay({
         <div
           onClick={(ev) => {
             ev.stopPropagation();
-            if (armedCloseIdx !== null) onDisarmClose();
+            if (activePanel !== null) ctrl.closePanel();
+            else if (armedCloseIdx !== null) ctrl.disarmClose();
           }}
           style={{
-            background: PALETTE.panel,
-            border: `3px solid ${PALETTE.panelEdge}`,
+            background: palette.panel,
+            border: `3px solid ${palette.panelEdge}`,
             boxShadow: "0 20px 60px rgba(0, 0, 0, 0.55)",
             width: "800px",
-            maxWidth: "92vw",
-            maxHeight: "calc(100vh - 140px)",
+            maxWidth: "calc(100vw - 264px)",
+            maxHeight: panelMaxH,
             display: "flex",
             flexDirection: "column",
             boxSizing: "border-box",
@@ -386,7 +466,7 @@ export function SwitcherOverlay({
               height: "76px",
               padding: "0 20px",
               boxSizing: "border-box",
-              color: PALETTE.textTitle,
+              color: palette.textTitle,
               fontSize: "22px",
               fontWeight: 700,
               whiteSpace: "nowrap",
@@ -409,7 +489,7 @@ export function SwitcherOverlay({
             }}
           >
             {session.apps.map((app, idx) => {
-              const sel = idx === session.sel;
+              const sel = appsFocused && idx === session.sel;
               const armed = armedCloseIdx === idx;
               return (
                 <div
@@ -419,12 +499,12 @@ export function SwitcherOverlay({
                   }}
                   onClick={(ev) => {
                     ev.stopPropagation();
-                    onCommit(app.appid);
+                    ctrl.commit(app.appid);
                   }}
                   style={{
                     height: "52px",
                     flexShrink: 0,
-                    background: sel ? PALETTE.selRow : "transparent",
+                    background: sel ? palette.selRow : "transparent",
                     display: "flex",
                     alignItems: "center",
                     padding: "0 8px 0 8px",
@@ -436,7 +516,7 @@ export function SwitcherOverlay({
                   <span
                     style={{
                       width: "20px",
-                      color: sel ? PALETTE.textSel : PALETTE.textName,
+                      color: sel ? palette.textSel : palette.textName,
                       fontSize: "22px",
                       textAlign: "center",
                       flexShrink: 0,
@@ -462,7 +542,7 @@ export function SwitcherOverlay({
                   <span
                     style={{
                       flex: "1 1 auto",
-                      color: sel ? PALETTE.textSel : PALETTE.textName,
+                      color: sel ? palette.textSel : palette.textName,
                       fontSize: "22px",
                       whiteSpace: "nowrap",
                       overflow: "hidden",
@@ -475,9 +555,11 @@ export function SwitcherOverlay({
                     <CloseButton
                       armed={armed}
                       title={armed ? t.closeConfirm : t.closeApp}
+                      closeBg={palette.closeBg}
+                      closeArmedBg={palette.closeArmedBg}
                       onClick={(ev) => {
                         ev.stopPropagation();
-                        onCloseApp(idx);
+                        ctrl.closeApp(idx);
                       }}
                     />
                   )}
@@ -486,6 +568,84 @@ export function SwitcherOverlay({
             })}
           </div>
         </div>
+      )}
+
+      {settings.footer && activePanel === "calendar" && (
+        <CalendarPanel
+          loc={loc}
+          palette={palette}
+          focusedIdx={focusZone === "panel" ? panelIdx : null}
+          viewYear={ctrl.calYear}
+          viewMonth={ctrl.calMonth}
+          collapsed={ctrl.calCollapsed}
+          onToggleCollapse={ctrl.toggleCalCollapse}
+          onShiftMonth={ctrl.shiftCalMonth}
+        />
+      )}
+
+      {settings.footer && activePanel === "volume" && (
+        <VolumePanel
+          loc={loc}
+          palette={palette}
+          masterVolume={ctrl.masterVolume}
+          masterMuted={ctrl.masterMuted}
+          groups={ctrl.audioGroups}
+          popupGroupKey={ctrl.volPopupGroupKey}
+          mutedStreams={ctrl.mutedStreams}
+          focusedIdx={focusZone === "panel" ? panelIdx : null}
+          onMasterChange={ctrl.setMasterVol}
+          onToggleMasterMute={ctrl.toggleMasterMute}
+          onGroupChange={ctrl.setGroupVol}
+          onStreamChange={ctrl.setStreamVol}
+          onToggleGroupMute={ctrl.toggleGroupMute}
+          onToggleStreamMute={ctrl.toggleStreamMute}
+          onOpenPopup={ctrl.openVolPopup}
+          onClosePopup={ctrl.closeVolPopup}
+        />
+      )}
+
+      {settings.footer && activePanel === "bluetooth" && (
+        <BluetoothPanel
+          loc={loc}
+          palette={palette}
+          state={ctrl.btState}
+          pending={ctrl.btPending}
+          powerBusy={ctrl.btPowerBusy}
+          focusedIdx={focusZone === "panel" ? panelIdx : null}
+          onTogglePower={ctrl.toggleBtPower}
+          onToggleDevice={ctrl.toggleBtDevice}
+          onOpenSettings={() => ctrl.openSettingsAndClose("Bluetooth")}
+        />
+      )}
+
+      {settings.footer && activePanel === "wifi" && (
+        <WifiPanel
+          loc={loc}
+          palette={palette}
+          state={ctrl.wifiState}
+          pending={ctrl.wifiPending}
+          powerBusy={ctrl.wifiPowerBusy}
+          focusedIdx={focusZone === "panel" ? panelIdx : null}
+          onTogglePower={ctrl.toggleWifiPower}
+          onToggleNetwork={ctrl.toggleWifiNetwork}
+          onOpenSettings={() => ctrl.openSettingsAndClose("Internet")}
+        />
+      )}
+
+      {settings.footer && (
+        <FooterBar
+          loc={loc}
+          palette={palette}
+          activePanel={activePanel}
+          focusedIdx={focusZone === "footer" ? footerIdx : null}
+          volume={ctrl.masterVolume}
+          muted={ctrl.masterMuted}
+          btPowered={ctrl.btState.powered}
+          btConnectedCount={btConnectedCount}
+          wifiEnabled={ctrl.wifiState.enabled}
+          battery={ctrl.battery}
+          onTogglePanel={ctrl.togglePanel}
+        />
       )}
     </div>
   );

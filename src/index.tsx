@@ -8,18 +8,8 @@ import { forceOverlayCleanup } from "./steam/overlay";
 const GLOBAL_COMPONENT_NAME = "AltTabSwitcherOverlay";
 
 function OverlayHost() {
-  const { session, armedCloseIdx, commit, cancel, closeApp, disarmClose } =
-    useOverlaySession();
-  return (
-    <SwitcherOverlay
-      session={session}
-      armedCloseIdx={armedCloseIdx}
-      onCommit={commit}
-      onCancel={cancel}
-      onCloseApp={closeApp}
-      onDisarmClose={disarmClose}
-    />
-  );
+  const ctrl = useOverlaySession();
+  return <SwitcherOverlay ctrl={ctrl} />;
 }
 
 export default definePlugin(() => {
