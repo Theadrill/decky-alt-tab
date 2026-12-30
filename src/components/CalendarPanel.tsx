@@ -48,6 +48,7 @@ function formatHeaderToday(now: Date, loc: Locale): string {
 export interface CalendarPanelProps {
   loc: Locale;
   palette: Palette;
+  scale: number;
   focusedIdx: number | null; // 0=collapse, 1=prev, 2=next
   viewYear: number;
   viewMonth: number;
@@ -59,6 +60,7 @@ export interface CalendarPanelProps {
 export function CalendarPanel({
   loc,
   palette,
+  scale,
   focusedIdx,
   viewYear,
   viewMonth,
@@ -66,6 +68,7 @@ export function CalendarPanel({
   onToggleCollapse,
   onShiftMonth,
 }: CalendarPanelProps) {
+  const s = (n: number) => Math.max(1, Math.round(n * scale));
   const t = STR[loc];
   const today = useMemo(() => new Date(), []);
   const [selected, setSelected] = useState(() => ({
@@ -82,13 +85,13 @@ export function CalendarPanel({
 
   const iconBtnStyle = (focused: boolean) => ({
     appearance: "none" as const,
-    width: "36px",
-    height: "36px",
+    width: `${s(34)}px`,
+    height: `${s(34)}px`,
     minWidth: 0,
     minHeight: 0,
     padding: 0,
     margin: 0,
-    borderRadius: "6px",
+    borderRadius: `${s(6)}px`,
     border: focused ? `2px solid ${palette.accent}` : `1px solid ${palette.panelEdge}`,
     background: focused ? withAlpha(palette.accent, 0.2) : palette.card,
     color: palette.textTitle,
@@ -107,11 +110,11 @@ export function CalendarPanel({
       onClick={(ev) => ev.stopPropagation()}
       style={{
         position: "fixed",
-        left: "16px",
-        bottom: "76px",
-        width: "424px",
-        maxWidth: "calc(100vw - 32px)",
-        maxHeight: "calc(100vh - 110px)",
+        left: `${s(16)}px`,
+        bottom: `${s(74)}px`,
+        width: `${s(424)}px`,
+        maxWidth: `calc(100vw - ${s(32)}px)`,
+        maxHeight: `calc(100vh - ${s(96)}px)`,
         background: palette.panel,
         backdropFilter: "blur(14px)",
         border: `2px solid ${palette.panelEdge}`,
@@ -125,8 +128,8 @@ export function CalendarPanel({
     >
       <div
         style={{
-          height: "60px",
-          padding: "0 18px",
+          height: `${s(56)}px`,
+          padding: `0 ${s(18)}px`,
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
@@ -138,7 +141,7 @@ export function CalendarPanel({
         <span
           style={{
             color: palette.textName,
-            fontSize: "20px",
+            fontSize: `${s(20)}px`,
             fontWeight: 500,
             whiteSpace: "nowrap",
             overflow: "hidden",
@@ -155,7 +158,7 @@ export function CalendarPanel({
           <ChevronIcon
             dir={collapsed ? "up" : "down"}
             color={palette.textTitle}
-            size={20}
+            size={s(20)}
           />
         </button>
       </div>
@@ -163,7 +166,7 @@ export function CalendarPanel({
       {!collapsed && (
         <div
           style={{
-            padding: "14px 18px 18px 18px",
+            padding: `${s(14)}px ${s(18)}px ${s(18)}px ${s(18)}px`,
             overflowY: "auto",
             boxSizing: "border-box",
           }}
@@ -173,19 +176,19 @@ export function CalendarPanel({
               display: "flex",
               alignItems: "center",
               justifyContent: "space-between",
-              marginBottom: "14px",
+              marginBottom: `${s(12)}px`,
             }}
           >
             <span
               style={{
                 color: palette.textTitle,
-                fontSize: "22px",
+                fontSize: `${s(22)}px`,
                 fontWeight: 700,
               }}
             >
               {monthTitle}
             </span>
-            <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: `${s(8)}px` }}>
               <button
                 type="button"
                 onClick={() => onShiftMonth(-1)}
@@ -199,7 +202,7 @@ export function CalendarPanel({
                     focusedIdx === 1 ? withAlpha(palette.accent, 0.2) : "transparent",
                 }}
               >
-                <span style={{ fontSize: "14px", lineHeight: 1 }}>▲</span>
+                <span style={{ fontSize: `${s(14)}px`, lineHeight: 1 }}>▲</span>
               </button>
               <button
                 type="button"
@@ -214,7 +217,7 @@ export function CalendarPanel({
                     focusedIdx === 2 ? withAlpha(palette.accent, 0.2) : "transparent",
                 }}
               >
-                <span style={{ fontSize: "14px", lineHeight: 1 }}>▼</span>
+                <span style={{ fontSize: `${s(14)}px`, lineHeight: 1 }}>▼</span>
               </button>
             </div>
           </div>
@@ -223,8 +226,8 @@ export function CalendarPanel({
             style={{
               display: "grid",
               gridTemplateColumns: "repeat(7, 1fr)",
-              gap: "4px",
-              marginBottom: "8px",
+              gap: `${s(4)}px`,
+              marginBottom: `${s(6)}px`,
             }}
           >
             {t.calWd2.map((wd) => (
@@ -233,10 +236,10 @@ export function CalendarPanel({
                 style={{
                   textAlign: "center",
                   color: palette.textMuted,
-                  fontSize: "18px",
+                  fontSize: `${s(17)}px`,
                   fontWeight: 500,
-                  height: "30px",
-                  lineHeight: "30px",
+                  height: `${s(28)}px`,
+                  lineHeight: `${s(28)}px`,
                 }}
               >
                 {wd}
@@ -248,7 +251,7 @@ export function CalendarPanel({
             style={{
               display: "grid",
               gridTemplateColumns: "repeat(7, 1fr)",
-              gap: "6px 4px",
+              gap: `${s(6)}px ${s(4)}px`,
             }}
           >
             {cells.map((c) => {
@@ -269,8 +272,8 @@ export function CalendarPanel({
                   }
                   style={{
                     appearance: "none",
-                    width: "44px",
-                    height: "44px",
+                    width: `${s(42)}px`,
+                    height: `${s(42)}px`,
                     minWidth: 0,
                     minHeight: 0,
                     margin: "0 auto",
@@ -286,7 +289,7 @@ export function CalendarPanel({
                       : c.inMonth
                         ? palette.textTitle
                         : withAlpha(palette.textMuted, 0.55),
-                    fontSize: "20px",
+                    fontSize: `${s(19)}px`,
                     fontWeight: isToday ? 700 : 500,
                     display: "flex",
                     alignItems: "center",

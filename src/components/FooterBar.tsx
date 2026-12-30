@@ -24,6 +24,7 @@ function formatClock(now: Date, loc: Locale): string {
 export interface FooterBarProps {
   loc: Locale;
   palette: Palette;
+  scale: number;
   activePanel: PanelKind;
   focusedIdx: number | null; // 0=calendar, 1=volume, 2=bluetooth, 3=wifi
   volume: number;
@@ -38,6 +39,7 @@ export interface FooterBarProps {
 export function FooterBar({
   loc,
   palette,
+  scale,
   activePanel,
   focusedIdx,
   volume,
@@ -48,6 +50,7 @@ export function FooterBar({
   battery,
   onTogglePanel,
 }: FooterBarProps) {
+  const s = (n: number) => Math.max(1, Math.round(n * scale));
   const [now, setNow] = useState(() => new Date());
 
   useEffect(() => {
@@ -59,14 +62,14 @@ export function FooterBar({
     active: boolean,
     focused: boolean,
     width: number,
-    height = 48,
+    height = s(48),
   ) => ({
     appearance: "none" as const,
     width: width > 0 ? `${width}px` : "auto",
     height: `${height}px`,
     minWidth: 0,
     minHeight: 0,
-    padding: width > 0 ? 0 : "0 14px",
+    padding: width > 0 ? 0 : `0 ${s(14)}px`,
     margin: 0,
     borderRadius: "999px",
     border: active || focused ? `2px solid ${palette.accent}` : "2px solid transparent",
@@ -93,13 +96,13 @@ export function FooterBar({
         left: 0,
         right: 0,
         bottom: 0,
-        height: "64px",
+        height: `${s(64)}px`,
         background: withAlpha(palette.bg, 0.94),
         borderTop: `1px solid ${palette.panelEdge}`,
         display: "flex",
         alignItems: "center",
         justifyContent: "space-between",
-        padding: "0 28px 0 14px",
+        padding: `0 ${s(28)}px 0 ${s(14)}px`,
         boxSizing: "border-box",
         zIndex: 2147483642,
       }}
@@ -107,12 +110,12 @@ export function FooterBar({
       <button
         type="button"
         onClick={() => onTogglePanel("calendar")}
-        style={pillStyle(activePanel === "calendar", focusedIdx === 0, 0, 44)}
+        style={pillStyle(activePanel === "calendar", focusedIdx === 0, 0, s(44))}
       >
         <span
           style={{
             color: activePanel === "calendar" ? palette.textSel : palette.textName,
-            fontSize: "20px",
+            fontSize: `${s(20)}px`,
             fontWeight: 500,
             whiteSpace: "nowrap",
             fontVariantNumeric: "tabular-nums",
@@ -122,24 +125,24 @@ export function FooterBar({
         </span>
       </button>
 
-      <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: `${s(10)}px` }}>
         <button
           type="button"
           onClick={() => onTogglePanel("volume")}
-          style={pillStyle(activePanel === "volume", focusedIdx === 1, 56, 48)}
+          style={pillStyle(activePanel === "volume", focusedIdx === 1, s(56), s(48))}
         >
           <VolumeIcon
             volume={volume}
             muted={muted}
             color={activePanel === "volume" ? palette.textSel : palette.textName}
-            size={26}
+            size={s(26)}
           />
         </button>
 
         <button
           type="button"
           onClick={() => onTogglePanel("bluetooth")}
-          style={pillStyle(activePanel === "bluetooth", focusedIdx === 2, 56, 48)}
+          style={pillStyle(activePanel === "bluetooth", focusedIdx === 2, s(56), s(48))}
         >
           <div style={{ position: "relative", display: "flex", alignItems: "center", justifyContent: "center" }}>
             <BluetoothIcon
@@ -150,16 +153,16 @@ export function FooterBar({
                     ? palette.textName
                     : palette.textMuted
               }
-              size={24}
+              size={s(24)}
             />
             {btPowered && btConnectedCount > 0 && (
               <span
                 style={{
                   position: "absolute",
-                  top: "-2px",
-                  right: "-4px",
-                  width: "8px",
-                  height: "8px",
+                  top: `${-s(2)}px`,
+                  right: `${-s(4)}px`,
+                  width: `${s(8)}px`,
+                  height: `${s(8)}px`,
                   borderRadius: "999px",
                   background: palette.accent,
                 }}
@@ -171,23 +174,24 @@ export function FooterBar({
         <button
           type="button"
           onClick={() => onTogglePanel("wifi")}
-          style={pillStyle(activePanel === "wifi", focusedIdx === 3, 56, 48)}
+          style={pillStyle(activePanel === "wifi", focusedIdx === 3, s(56), s(48))}
         >
           <WifiIcon
             enabled={wifiEnabled}
             color={activePanel === "wifi" ? palette.textSel : palette.textName}
-            size={26}
+            size={s(26)}
           />
         </button>
 
         {battery.hasBattery && (
-          <div style={{ paddingLeft: "10px", display: "flex", alignItems: "center" }}>
+          <div style={{ paddingLeft: `${s(10)}px`, display: "flex", alignItems: "center" }}>
             <BatteryIcon
               percent={battery.percent}
               charging={battery.charging}
               plugged={battery.plugged}
               color={palette.textName}
               accent={palette.accent}
+              scale={scale}
             />
           </div>
         )}

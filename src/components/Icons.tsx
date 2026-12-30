@@ -77,26 +77,29 @@ export function BatteryIcon({
   plugged,
   color,
   accent,
+  scale = 1,
 }: {
   percent: number;
   charging: boolean;
   plugged: boolean;
   color: string;
   accent: string;
+  scale?: number;
 }) {
+  const s = (n: number) => Math.max(1, Math.round(n * scale));
   const clamped = Math.max(0, Math.min(100, Math.round(percent)));
   const fillW = Math.round((clamped / 100) * 32);
   const fillColor = clamped <= 15 && !charging ? "#e5484d" : color;
 
   return (
-    <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-      <div style={{ display: "flex", alignItems: "center", gap: "3px" }}>
+    <div style={{ display: "flex", alignItems: "center", gap: `${s(8)}px` }}>
+      <div style={{ display: "flex", alignItems: "center", gap: `${s(3)}px` }}>
         {charging ? (
-          <svg width="16" height="18" viewBox="0 0 16 18" fill="none">
+          <svg width={s(16)} height={s(18)} viewBox="0 0 16 18" fill="none">
             <path d="M9.5 1L2 10H7.5L6.5 17L14 8H8.5L9.5 1Z" fill={accent} />
           </svg>
         ) : plugged ? (
-          <svg width="16" height="16" viewBox="0 0 18 18" fill="none">
+          <svg width={s(16)} height={s(16)} viewBox="0 0 18 18" fill="none">
             <path
               d="M3 9.5L7.2 13.5L15 5"
               stroke={accent}
@@ -106,11 +109,11 @@ export function BatteryIcon({
             />
           </svg>
         ) : null}
-        <span style={{ color, fontSize: "20px", fontWeight: 500, fontVariantNumeric: "tabular-nums" }}>
+        <span style={{ color, fontSize: `${s(20)}px`, fontWeight: 500, fontVariantNumeric: "tabular-nums" }}>
           {clamped}%
         </span>
       </div>
-      <svg width="46" height="24" viewBox="0 0 46 24" fill="none">
+      <svg width={s(46)} height={s(24)} viewBox="0 0 46 24" fill="none">
         <rect x="1.5" y="2" width="38" height="20" rx="2.5" stroke={color} strokeWidth="2" />
         <rect x="40.5" y="7.5" width="4" height="9" rx="1" fill={color} />
         <rect x="4.5" y="5" width={fillW} height="14" rx="1" fill={fillColor} />

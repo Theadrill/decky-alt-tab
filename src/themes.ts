@@ -228,3 +228,15 @@ export function resolvePalette(
   p.panel = withAlpha(p.panel, 0.94);
   return p;
 }
+
+/**
+ * Scale factor relative to the v0.2.5 1280x800 design canvas so Steam Big
+ * Picture's DPR scaling (e.g. 854x534 @ dpr=1.5 handheld) renders at crisp
+ * 1:1 physical proportions instead of overflowing.
+ */
+export function computeUiScale(win: Window | null): number {
+  const w = win || window;
+  const vw = w?.innerWidth || 1280;
+  const vh = w?.innerHeight || 800;
+  return Math.max(0.5, Math.min(1, Math.min(vw / 1280, vh / 800)));
+}

@@ -7,21 +7,24 @@ function PillSwitch({
   checked,
   palette,
   focused,
+  scale,
   onClick,
 }: {
   checked: boolean;
   palette: Palette;
   focused: boolean;
+  scale: number;
   onClick: () => void;
 }) {
+  const s = (n: number) => Math.max(1, Math.round(n * scale));
   return (
     <button
       type="button"
       onClick={onClick}
       style={{
         appearance: "none",
-        width: "56px",
-        height: "30px",
+        width: `${s(54)}px`,
+        height: `${s(28)}px`,
         minWidth: 0,
         minHeight: 0,
         padding: 0,
@@ -39,10 +42,10 @@ function PillSwitch({
       <span
         style={{
           position: "absolute",
-          top: "2px",
-          left: checked ? "28px" : "2px",
-          width: "22px",
-          height: "22px",
+          top: `${s(2)}px`,
+          left: checked ? `${s(28)}px` : `${s(2)}px`,
+          width: `${s(20)}px`,
+          height: `${s(20)}px`,
           borderRadius: "999px",
           background: "#f2f5fa",
           boxShadow: "0 1px 4px rgba(0, 0, 0, 0.45)",
@@ -55,6 +58,7 @@ function PillSwitch({
 export interface BluetoothPanelProps {
   loc: Locale;
   palette: Palette;
+  scale: number;
   state: BtState;
   pending: Record<string, "connect" | "disconnect">;
   powerBusy: boolean;
@@ -67,6 +71,7 @@ export interface BluetoothPanelProps {
 export function BluetoothPanel({
   loc,
   palette,
+  scale,
   state,
   pending,
   powerBusy,
@@ -75,6 +80,7 @@ export function BluetoothPanel({
   onToggleDevice,
   onOpenSettings,
 }: BluetoothPanelProps) {
+  const s = (n: number) => Math.max(1, Math.round(n * scale));
   const t = STR[loc];
   const newBtnIdx = state.devices.length + 1;
 
@@ -86,10 +92,10 @@ export function BluetoothPanel({
         position: "fixed",
         left: "50%",
         transform: "translateX(-50%)",
-        bottom: "76px",
-        width: "620px",
-        maxWidth: "calc(100vw - 32px)",
-        maxHeight: "calc(100vh - 110px)",
+        bottom: `${s(74)}px`,
+        width: `${s(620)}px`,
+        maxWidth: `calc(100vw - ${s(32)}px)`,
+        maxHeight: `calc(100vh - ${s(96)}px)`,
         background: palette.panel,
         backdropFilter: "blur(14px)",
         border: `2px solid ${palette.panelEdge}`,
@@ -103,8 +109,8 @@ export function BluetoothPanel({
     >
       <div
         style={{
-          height: "56px",
-          padding: "0 18px",
+          height: `${s(54)}px`,
+          padding: `0 ${s(18)}px`,
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
@@ -113,20 +119,21 @@ export function BluetoothPanel({
           boxSizing: "border-box",
         }}
       >
-        <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
-          <BluetoothIcon color={state.powered ? palette.accent : palette.textMuted} size={24} />
-          <span style={{ color: palette.textTitle, fontSize: "22px", fontWeight: 700 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: `${s(12)}px` }}>
+          <BluetoothIcon color={state.powered ? palette.accent : palette.textMuted} size={s(24)} />
+          <span style={{ color: palette.textTitle, fontSize: `${s(22)}px`, fontWeight: 700 }}>
             Bluetooth
           </span>
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: "12px", opacity: powerBusy ? 0.6 : 1 }}>
-          <span style={{ color: palette.textName, fontSize: "20px", fontWeight: 500 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: `${s(12)}px`, opacity: powerBusy ? 0.6 : 1 }}>
+          <span style={{ color: palette.textName, fontSize: `${s(20)}px`, fontWeight: 500 }}>
             {state.powered ? t.on : t.off}
           </span>
           <PillSwitch
             checked={state.powered}
             palette={palette}
             focused={focusedIdx === 0}
+            scale={scale}
             onClick={onTogglePower}
           />
         </div>
@@ -136,7 +143,7 @@ export function BluetoothPanel({
         style={{
           overflowY: "auto",
           overflowX: "hidden",
-          maxHeight: "min(416px, calc(100vh - 250px))",
+          maxHeight: `min(${s(400)}px, calc(100vh - ${s(230)}px))`,
           display: "flex",
           flexDirection: "column",
           boxSizing: "border-box",
@@ -145,12 +152,12 @@ export function BluetoothPanel({
         {state.devices.length === 0 ? (
           <div
             style={{
-              height: "56px",
+              height: `${s(52)}px`,
               display: "flex",
               alignItems: "center",
               justifyContent: "center",
               color: palette.textMuted,
-              fontSize: "19px",
+              fontSize: `${s(19)}px`,
             }}
           >
             {t.btNone}
@@ -175,17 +182,17 @@ export function BluetoothPanel({
                 style={{
                   appearance: "none",
                   width: "100%",
-                  height: "52px",
+                  height: `${s(50)}px`,
                   minWidth: 0,
                   minHeight: 0,
-                  padding: "0 18px",
+                  padding: `0 ${s(18)}px`,
                   margin: 0,
                   border: focused ? `2px solid ${palette.accent}` : "2px solid transparent",
                   background: focused ? withAlpha(palette.accent, 0.16) : "transparent",
                   display: "flex",
                   alignItems: "center",
                   justifyContent: "space-between",
-                  gap: "12px",
+                  gap: `${s(12)}px`,
                   cursor: "pointer",
                   outline: "none",
                   flexShrink: 0,
@@ -193,15 +200,15 @@ export function BluetoothPanel({
                   textAlign: "left",
                 }}
               >
-                <div style={{ display: "flex", alignItems: "center", gap: "12px", minWidth: 0 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: `${s(12)}px`, minWidth: 0 }}>
                   <BluetoothIcon
                     color={dev.connected ? palette.accent : palette.textMuted}
-                    size={22}
+                    size={s(22)}
                   />
                   <span
                     style={{
                       color: palette.textTitle,
-                      fontSize: "20px",
+                      fontSize: `${s(20)}px`,
                       fontWeight: 500,
                       whiteSpace: "nowrap",
                       overflow: "hidden",
@@ -211,12 +218,12 @@ export function BluetoothPanel({
                     {dev.name}
                   </span>
                 </div>
-                <div style={{ display: "flex", alignItems: "center", gap: "6px", flexShrink: 0 }}>
-                  {!p && dev.connected && <CheckIcon color={palette.accent} size={18} />}
+                <div style={{ display: "flex", alignItems: "center", gap: `${s(6)}px`, flexShrink: 0 }}>
+                  {!p && dev.connected && <CheckIcon color={palette.accent} size={s(18)} />}
                   <span
                     style={{
                       color: dev.connected && !p ? palette.accent : palette.textMuted,
-                      fontSize: "18px",
+                      fontSize: `${s(18)}px`,
                       fontWeight: dev.connected && !p ? 700 : 500,
                     }}
                   >
@@ -229,17 +236,17 @@ export function BluetoothPanel({
         )}
       </div>
 
-      <div style={{ padding: "12px 14px", flexShrink: 0 }}>
+      <div style={{ padding: `${s(12)}px ${s(14)}px`, flexShrink: 0 }}>
         <button
           type="button"
           onClick={onOpenSettings}
           style={{
             appearance: "none",
             width: "100%",
-            height: "48px",
+            height: `${s(46)}px`,
             minWidth: 0,
             minHeight: 0,
-            padding: "0 16px",
+            padding: `0 ${s(16)}px`,
             margin: 0,
             border:
               focusedIdx === newBtnIdx
@@ -250,7 +257,7 @@ export function BluetoothPanel({
                 ? withAlpha(palette.accent, 0.34)
                 : withAlpha(palette.accent, 0.16),
             color: palette.textTitle,
-            fontSize: "20px",
+            fontSize: `${s(20)}px`,
             fontWeight: 700,
             cursor: "pointer",
             outline: "none",

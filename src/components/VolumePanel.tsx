@@ -13,13 +13,16 @@ function VolumeTrack({
   value,
   muted,
   palette,
+  scale,
   onChange,
 }: {
   value: number;
   muted: boolean;
   palette: Palette;
+  scale: number;
   onChange: (pct: number) => void;
 }) {
+  const s = (n: number) => Math.max(1, Math.round(n * scale));
   const draggingRef = useRef(false);
   const trackRef = useRef<HTMLDivElement | null>(null);
 
@@ -30,6 +33,8 @@ function VolumeTrack({
   };
 
   const displayVal = muted ? 0 : clampPct(value);
+  const thumbSize = s(26);
+  const padX = Math.max(16, s(20));
 
   return (
     <div
@@ -58,8 +63,8 @@ function VolumeTrack({
       style={{
         position: "relative",
         flex: "1 1 auto",
-        height: "48px",
-        padding: "0 20px",
+        height: `${Math.max(36, s(48))}px`,
+        padding: `0 ${padX}px`,
         margin: 0,
         display: "flex",
         alignItems: "center",
@@ -73,7 +78,7 @@ function VolumeTrack({
         style={{
           position: "relative",
           width: "100%",
-          height: "14px",
+          height: `${s(12)}px`,
           background: palette.card,
           border: `1px solid ${palette.cardEdge}`,
           boxSizing: "border-box",
@@ -92,8 +97,8 @@ function VolumeTrack({
             left: `${displayVal}%`,
             top: "50%",
             transform: "translate(-50%, -50%)",
-            width: "28px",
-            height: "28px",
+            width: `${thumbSize}px`,
+            height: `${thumbSize}px`,
             borderRadius: "999px",
             background: "#f2f5fa",
             boxShadow: "0 2px 8px rgba(0, 0, 0, 0.45)",
@@ -108,12 +113,15 @@ function VolumeTrack({
 function StepButton({
   label,
   palette,
+  scale,
   onStep,
 }: {
   label: string;
   palette: Palette;
+  scale: number;
   onStep: () => void;
 }) {
+  const s = (n: number) => Math.max(1, Math.round(n * scale));
   const holdTimer = useRef<number | null>(null);
   const repeatTimer = useRef<number | null>(null);
 
@@ -146,8 +154,8 @@ function StepButton({
       onPointerCancel={stop}
       style={{
         appearance: "none",
-        width: "40px",
-        height: "40px",
+        width: `${s(38)}px`,
+        height: `${s(38)}px`,
         minWidth: 0,
         minHeight: 0,
         padding: 0,
@@ -156,7 +164,7 @@ function StepButton({
         border: `1px solid ${palette.cardEdge}`,
         background: palette.card,
         color: palette.textTitle,
-        fontSize: "24px",
+        fontSize: `${s(24)}px`,
         fontWeight: 500,
         lineHeight: 1,
         display: "flex",
@@ -176,6 +184,7 @@ function StepButton({
 export interface VolumePanelProps {
   loc: Locale;
   palette: Palette;
+  scale: number;
   masterVolume: number;
   masterMuted: boolean;
   groups: AudioGroup[];
@@ -195,6 +204,7 @@ export interface VolumePanelProps {
 export function VolumePanel({
   loc,
   palette,
+  scale,
   masterVolume,
   masterMuted,
   groups,
@@ -210,6 +220,7 @@ export function VolumePanel({
   onOpenPopup,
   onClosePopup,
 }: VolumePanelProps) {
+  const s = (n: number) => Math.max(1, Math.round(n * scale));
   const t = STR[loc];
   const popupGroup = popupGroupKey
     ? groups.find((g) => g.key === popupGroupKey) || null
@@ -232,10 +243,10 @@ export function VolumePanel({
         position: "fixed",
         left: "50%",
         transform: "translateX(-50%)",
-        bottom: "76px",
-        width: "800px",
-        maxWidth: "calc(100vw - 32px)",
-        maxHeight: "calc(100vh - 110px)",
+        bottom: `${s(74)}px`,
+        width: `${s(800)}px`,
+        maxWidth: `calc(100vw - ${s(32)}px)`,
+        maxHeight: `calc(100vh - ${s(96)}px)`,
         background: palette.panel,
         backdropFilter: "blur(14px)",
         border: `2px solid ${palette.panelEdge}`,
@@ -250,8 +261,8 @@ export function VolumePanel({
       {popupGroup && (
         <div
           style={{
-            height: "52px",
-            padding: "0 14px",
+            height: `${s(50)}px`,
+            padding: `0 ${s(14)}px`,
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
@@ -267,17 +278,17 @@ export function VolumePanel({
               border: "none",
               background: "transparent",
               color: palette.textTitle,
-              fontSize: "20px",
+              fontSize: `${s(20)}px`,
               fontWeight: 700,
               display: "flex",
               alignItems: "center",
-              gap: "8px",
+              gap: `${s(8)}px`,
               cursor: "pointer",
-              padding: "6px 8px",
+              padding: `${s(6)}px ${s(8)}px`,
               outline: "none",
             }}
           >
-            <ChevronIcon dir="left" color={palette.textTitle} size={20} />
+            <ChevronIcon dir="left" color={palette.textTitle} size={s(20)} />
             <span>{popupGroup.name}</span>
           </button>
           <button
@@ -285,15 +296,15 @@ export function VolumePanel({
             onClick={onClosePopup}
             style={{
               appearance: "none",
-              width: "36px",
-              height: "36px",
+              width: `${s(36)}px`,
+              height: `${s(36)}px`,
               minWidth: 0,
               minHeight: 0,
               border: "none",
               borderRadius: "999px",
               background: "transparent",
               color: palette.textName,
-              fontSize: "24px",
+              fontSize: `${s(24)}px`,
               cursor: "pointer",
               display: "flex",
               alignItems: "center",
@@ -310,11 +321,11 @@ export function VolumePanel({
         style={{
           overflowY: "auto",
           overflowX: "hidden",
-          maxHeight: "min(340px, calc(100vh - 260px))",
-          padding: "8px 14px",
+          maxHeight: `min(${s(340)}px, calc(100vh - ${s(220)}px))`,
+          padding: `${s(8)}px ${s(14)}px`,
           display: "flex",
           flexDirection: "column",
-          gap: "4px",
+          gap: `${s(4)}px`,
           boxSizing: "border-box",
         }}
       >
@@ -327,13 +338,13 @@ export function VolumePanel({
                 key={st.id}
                 onWheel={onWheelStep(st.volume, (v) => onStreamChange(st.id, v))}
                 style={{
-                  height: "58px",
+                  height: `${s(56)}px`,
                   flexShrink: 0,
-                  padding: "0 8px",
+                  padding: `0 ${s(8)}px`,
                   display: "flex",
                   alignItems: "center",
-                  gap: "12px",
-                  borderRadius: "6px",
+                  gap: `${s(12)}px`,
+                  borderRadius: `${s(6)}px`,
                   background: focused ? withAlpha(palette.accent, 0.16) : "transparent",
                   border: focused ? `2px solid ${palette.accent}` : "2px solid transparent",
                   boxSizing: "border-box",
@@ -344,8 +355,8 @@ export function VolumePanel({
                   onClick={() => onToggleStreamMute(st.id, st.volume)}
                   style={{
                     appearance: "none",
-                    width: "40px",
-                    height: "40px",
+                    width: `${s(40)}px`,
+                    height: `${s(40)}px`,
                     minWidth: 0,
                     minHeight: 0,
                     padding: 0,
@@ -363,15 +374,15 @@ export function VolumePanel({
                     volume={st.volume}
                     muted={isMuted}
                     color={isMuted ? palette.textMuted : palette.textTitle}
-                    size={26}
+                    size={s(26)}
                   />
                 </button>
                 <span
                   style={{
-                    width: "196px",
+                    width: `${s(196)}px`,
                     flexShrink: 0,
                     color: palette.textTitle,
-                    fontSize: "20px",
+                    fontSize: `${s(20)}px`,
                     whiteSpace: "nowrap",
                     overflow: "hidden",
                     textOverflow: "ellipsis",
@@ -383,15 +394,16 @@ export function VolumePanel({
                   value={st.volume}
                   muted={isMuted}
                   palette={palette}
+                  scale={scale}
                   onChange={(v) => onStreamChange(st.id, v)}
                 />
                 <span
                   style={{
-                    width: "60px",
+                    width: `${s(60)}px`,
                     textAlign: "right",
                     flexShrink: 0,
                     color: isMuted ? palette.textMuted : palette.textTitle,
-                    fontSize: "20px",
+                    fontSize: `${s(20)}px`,
                     fontWeight: 700,
                     fontVariantNumeric: "tabular-nums",
                   }}
@@ -404,12 +416,12 @@ export function VolumePanel({
         ) : groups.length === 0 ? (
           <div
             style={{
-              height: "56px",
+              height: `${s(54)}px`,
               display: "flex",
               alignItems: "center",
               justifyContent: "center",
               color: palette.textMuted,
-              fontSize: "19px",
+              fontSize: `${s(19)}px`,
             }}
           >
             {t.volNoApps}
@@ -424,13 +436,13 @@ export function VolumePanel({
                 key={grp.key}
                 onWheel={onWheelStep(grp.volume, (v) => onGroupChange(grp, v))}
                 style={{
-                  height: "58px",
+                  height: `${s(56)}px`,
                   flexShrink: 0,
-                  padding: "0 8px",
+                  padding: `0 ${s(8)}px`,
                   display: "flex",
                   alignItems: "center",
-                  gap: "12px",
-                  borderRadius: "6px",
+                  gap: `${s(12)}px`,
+                  borderRadius: `${s(6)}px`,
                   background: focused ? withAlpha(palette.accent, 0.16) : "transparent",
                   border: focused ? `2px solid ${palette.accent}` : "2px solid transparent",
                   boxSizing: "border-box",
@@ -441,8 +453,8 @@ export function VolumePanel({
                   onClick={() => onToggleGroupMute(grp)}
                   style={{
                     appearance: "none",
-                    width: "40px",
-                    height: "40px",
+                    width: `${s(40)}px`,
+                    height: `${s(40)}px`,
                     minWidth: 0,
                     minHeight: 0,
                     padding: 0,
@@ -460,15 +472,15 @@ export function VolumePanel({
                     volume={grp.volume}
                     muted={allMuted}
                     color={allMuted ? palette.textMuted : palette.textTitle}
-                    size={26}
+                    size={s(26)}
                   />
                 </button>
                 <span
                   style={{
-                    width: multi ? "160px" : "196px",
+                    width: `${multi ? s(160) : s(196)}px`,
                     flexShrink: 0,
                     color: palette.textTitle,
-                    fontSize: "20px",
+                    fontSize: `${s(20)}px`,
                     whiteSpace: "nowrap",
                     overflow: "hidden",
                     textOverflow: "ellipsis",
@@ -482,8 +494,8 @@ export function VolumePanel({
                     onClick={() => onOpenPopup(grp.key)}
                     style={{
                       appearance: "none",
-                      width: "28px",
-                      height: "32px",
+                      width: `${s(28)}px`,
+                      height: `${s(32)}px`,
                       minWidth: 0,
                       minHeight: 0,
                       padding: 0,
@@ -497,22 +509,23 @@ export function VolumePanel({
                       outline: "none",
                     }}
                   >
-                    <ChevronIcon dir="right" color={palette.textName} size={18} />
+                    <ChevronIcon dir="right" color={palette.textName} size={s(18)} />
                   </button>
                 )}
                 <VolumeTrack
                   value={grp.volume}
                   muted={allMuted}
                   palette={palette}
+                  scale={scale}
                   onChange={(v) => onGroupChange(grp, v)}
                 />
                 <span
                   style={{
-                    width: "60px",
+                    width: `${s(60)}px`,
                     textAlign: "right",
                     flexShrink: 0,
                     color: allMuted ? palette.textMuted : palette.textTitle,
-                    fontSize: "20px",
+                    fontSize: `${s(20)}px`,
                     fontWeight: 700,
                     fontVariantNumeric: "tabular-nums",
                   }}
@@ -528,13 +541,13 @@ export function VolumePanel({
       <div
         onWheel={onWheelStep(masterVolume, onMasterChange)}
         style={{
-          height: "72px",
+          height: `${s(68)}px`,
           flexShrink: 0,
           borderTop: `1px solid ${palette.panelEdge}`,
-          padding: "0 20px",
+          padding: `0 ${s(20)}px`,
           display: "flex",
           alignItems: "center",
-          gap: "16px",
+          gap: `${s(12)}px`,
           background: masterFocused ? withAlpha(palette.accent, 0.16) : "transparent",
           boxShadow: masterFocused ? `inset 0 0 0 2px ${palette.accent}` : "none",
           boxSizing: "border-box",
@@ -545,8 +558,8 @@ export function VolumePanel({
           onClick={onToggleMasterMute}
           style={{
             appearance: "none",
-            width: "44px",
-            height: "44px",
+            width: `${s(44)}px`,
+            height: `${s(44)}px`,
             minWidth: 0,
             minHeight: 0,
             padding: 0,
@@ -564,13 +577,14 @@ export function VolumePanel({
             volume={masterVolume}
             muted={masterMuted}
             color={masterMuted ? palette.textMuted : palette.textTitle}
-            size={28}
+            size={s(28)}
           />
         </button>
 
         <StepButton
           label="−"
           palette={palette}
+          scale={scale}
           onStep={() => onMasterChange(clampPct(masterVolume - 5))}
         />
 
@@ -578,22 +592,24 @@ export function VolumePanel({
           value={masterVolume}
           muted={masterMuted}
           palette={palette}
+          scale={scale}
           onChange={onMasterChange}
         />
 
         <StepButton
           label="+"
           palette={palette}
+          scale={scale}
           onStep={() => onMasterChange(clampPct(masterVolume + 5))}
         />
 
         <span
           style={{
-            width: "64px",
+            width: `${s(64)}px`,
             textAlign: "right",
             flexShrink: 0,
             color: masterMuted ? palette.textMuted : palette.textTitle,
-            fontSize: "22px",
+            fontSize: `${s(22)}px`,
             fontWeight: 700,
             fontVariantNumeric: "tabular-nums",
           }}
