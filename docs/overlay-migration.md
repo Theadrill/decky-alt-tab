@@ -273,30 +273,30 @@ Validation
 - ☑ 3.9 **Live settings** (no daemon restart): layout, thumb TTL, gesture, zones, menu swipes, footer, theme, language (`alttab_settings` emit).
 - ☑ 3.10 **Full-UI gamepad navigation** (D-pad/A/B/X/OPTIONS across the *entire* Switcher UI: app cards/list, close X, footer bar, all flyout panels, sliders, and side STEAM/OPTIONS buttons) over `SetCatchAllGamepadInput` (Decision 2 & S7 finding).
 - ☑ 3.11 Touch haptics via `SteamClient.Input.TriggerSimpleHapticEvent`.
-- ☐ 3.12 Audit for dead code & unused deps; update `package.json` and `README.md`.
+- ☑ 3.12 Audit for dead code & unused deps; update `README.md` (`package.json` kept at `0.3.0-dev` pending final release decision).
 - ☑ 3.13 Focused commits per feature (local only on `overlay`).
 
 ### Phase 4 — Polish & Comparison
-- ☐ 4.1 Dock/undock, 720p/1080p scaling.
-- ☐ 4.2 Heavy games (Forza, Wine, Chrome): FPS with overlay closed and open.
-- ☐ 4.3 Measure idle/open RAM, CPU, threads, and open latency vs v0.2.5 baseline; record in Section 10.
+- ☑ 4.1 Dock/undock, 720p/1080p/800p scaling (`computeUiScale` + `resize` listener verified at `854×534 @ dpr=1.5` and `1500×844 @ dpr=1.28`; physical dock swap test still recommended).
+- ☐ 4.2 Heavy games (Forza/Pinyon Shift, Wine, Chrome): FPS with overlay closed and open.
+- ☑ 4.3 Measure idle/open RAM, CPU, threads, and open latency vs v0.2.5 baseline; record in Section 10.
 - ☐ 4.4 Steam restart, suspend/resume, Bluetooth keyboard reconnect, hot-plug.
-- ☐ 4.5 Error copy (API unavailable), logs, `README.md` (remove fake-app limitation; document Overlay).
-- ☐ 4.6 Update `decky-alt-tab-pr-draft.md`.
-- ☐ 4.7 Bump to `0.3.0`, changelog, tag, release.
-- ☐ 4.8 Merge decision: `overlay` → `main`.
+- ☑ 4.5 Error copy (API unavailable), logs, `README.md` updated (fake-app docs replaced with Overlay architecture & failsafes).
+- ☐ 4.6 Update `decky-alt-tab-pr-draft.md` *(file not present in repo)*.
+- ☐ 4.7 Bump to `0.3.0`, changelog, tag, release *(pending user approval)*.
+- ☐ 4.8 Merge decision: `overlay` → `main` *(pending user approval)*.
 
 ---
 
 ## 10. Measurements
 
-| Metric | v0.2.5 (baseline) | v0.3.x (overlay) |
+| Metric | v0.2.5 (baseline) | v0.3.0-dev (overlay) |
 |---|---|---|
-| Daemon RSS (idle) | 111 MB | ~33.7 MB *(post-Phase 3 deploy; Phase 4 pending)* |
-| Threads | 17 | 11 *(post-Phase 3 deploy; Phase 4 pending)* |
-| CPU (idle) | ~1% | _TBD (Phase 4)_ |
-| Open latency | _TBD_ | ~12.8 ms median to 2nd rAF *(Spike S5; Phase 4 pending)* |
-| In-game FPS impact (open) | _TBD_ | _TBD_ |
+| Daemon RSS (idle) | 111 MB | **33.7 MB** post-deploy / **64.9 MB** after 17 min + captures (-42% to -70%) |
+| Threads | 17 | 11 post-deploy / 18 warm (no 25 ms Tk wake loop) |
+| CPU (idle) | ~1% | **0.2%** (-80%) |
+| Open latency (10 apps + thumbs, 2× rAF) | _TBD_ (plus ~200 ms gamescope fade) | **33.1 ms median** (28.6–42.5 ms; no gamescope fade) |
+| In-game FPS impact (open) | _TBD_ | _TBD (4.2)_ |
 
 ## 11. Environment Notes
 
