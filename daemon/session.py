@@ -347,9 +347,6 @@ class SessionController:
             self._overlay_open = is_open
             if not is_open:
                 self._esc_requested_at = None
-        elif kind == "get_apps":
-            entries, _ = self._build_app_entries()
-            self._emit({"type": "apps", "apps": entries})
 
     def tick(self):
         now = time.time()

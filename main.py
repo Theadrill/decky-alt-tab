@@ -553,7 +553,3 @@ class Plugin:
         _bridge._overlay_open = bool(is_open)
         await _bridge.send_cmd({"cmd": "overlay_state", "open": bool(is_open)})
         return {"ok": True}
-
-    async def overlay_get_apps(self):
-        await _bridge.send_cmd({"cmd": "get_apps"})
-        return {"ok": True}

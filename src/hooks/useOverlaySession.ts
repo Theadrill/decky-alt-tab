@@ -171,6 +171,7 @@ export function useOverlaySession(): OverlaySessionControls {
   const volPopupRef = useRef(volPopupGroupKey);
   const masterVolRef = useRef(masterVolume);
   const masterMutedRef = useRef(masterMuted);
+  const mutedStreamsRef = useRef(mutedStreams);
   const audioDevRef = useRef(audioDeviceId);
   const btStateRef = useRef(btState);
   const wifiStateRef = useRef(wifiState);
@@ -188,6 +189,7 @@ export function useOverlaySession(): OverlaySessionControls {
   volPopupRef.current = volPopupGroupKey;
   masterVolRef.current = masterVolume;
   masterMutedRef.current = masterMuted;
+  mutedStreamsRef.current = mutedStreams;
   audioDevRef.current = audioDeviceId;
   btStateRef.current = btState;
   wifiStateRef.current = wifiState;
@@ -460,50 +462,47 @@ export function useOverlaySession(): OverlaySessionControls {
   const toggleStreamMute = useCallback(
     (streamId: number, currentVol: number) => {
       triggerHaptic();
-      setMutedStreams((prev) => {
-        const copy = { ...prev };
-        if (streamId in copy || currentVol <= 0) {
-          const restore = copy[streamId] ?? 100;
-          delete copy[streamId];
-          setStreamVol(streamId, restore);
-        } else {
-          copy[streamId] = currentVol;
-          setStreamVol(streamId, 0);
-        }
-        return copy;
-      });
+      const prev = mutedStreamsRef.current;
+      const copy = { ...prev };
+      if (streamId in copy || currentVol <= 0) {
+        const restore = copy[streamId] ?? 100;
+        delete copy[streamId];
+        setMutedStreams(copy);
+        setStreamVol(streamId, restore);
+      } else {
+        copy[streamId] = currentVol;
+        setMutedStreams(copy);
+        setStreamVol(streamId, 0);
+      }
     },
     [setStreamVol],
   );
 
-  const toggleGroupMute = useCallback(
-    (group: AudioGroup) => {
-      triggerHaptic();
-      setMutedStreams((prev) => {
-        const copy = { ...prev };
-        const allMuted = group.streams.every((s) => s.id in copy || s.volume <= 0);
-        for (const s of group.streams) {
-          if (allMuted) {
-            const restore = copy[s.id] ?? 100;
-            delete copy[s.id];
-            setAppVolume(s.id, restore);
-          } else {
-            if (!(s.id in copy)) copy[s.id] = s.volume > 0 ? s.volume : 100;
-            setAppVolume(s.id, 0);
-          }
-        }
-        setRawStreams((rs) =>
-          rs.map((r) => {
-            const match = group.streams.find((s) => s.id === r.id);
-            if (!match) return r;
-            return { ...r, flVolume: allMuted ? (prev[r.id] ?? 100) / 100 : 0 };
-          }),
-        );
-        return copy;
-      });
-    },
-    [],
-  );
+  const toggleGroupMute = useCallback((group: AudioGroup) => {
+    triggerHaptic();
+    const prev = mutedStreamsRef.current;
+    const copy = { ...prev };
+    const allMuted = group.streams.every((s) => s.id in copy || s.volume <= 0);
+    const restoreMap = new Map<number, number>();
+    for (const s of group.streams) {
+      if (allMuted) {
+        const restore = copy[s.id] ?? 100;
+        delete copy[s.id];
+        restoreMap.set(s.id, restore);
+        setAppVolume(s.id, restore);
+      } else {
+        if (!(s.id in copy)) copy[s.id] = s.volume > 0 ? s.volume : 100;
+        restoreMap.set(s.id, 0);
+        setAppVolume(s.id, 0);
+      }
+    }
+    setMutedStreams(copy);
+    setRawStreams((rs) =>
+      rs.map((r) =>
+        restoreMap.has(r.id) ? { ...r, flVolume: (restoreMap.get(r.id) ?? 0) / 100 } : r,
+      ),
+    );
+  }, []);
 
   const openVolPopup = useCallback((groupKey: string) => {
     triggerHaptic();

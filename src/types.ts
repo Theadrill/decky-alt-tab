@@ -146,8 +146,7 @@ export type DaemonEvent =
     }
   | { type: "switched"; appid: string }
   | { type: "menu_gesture"; which: SteamMenuTarget }
-  | { type: "force_close" }
-  | { type: "apps"; apps: AppEntry[] };
+  | { type: "force_close" };
 
 export interface OverlaySessionState {
   sessionId: number;
