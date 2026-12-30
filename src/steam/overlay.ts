@@ -151,12 +151,14 @@ export function notifyRunningApp(appid: string, win?: string | null): void {
     return;
   }
   try {
-    const g = steamGlobals();
+    const ui = steamGlobals().SteamUIStore;
+    if (ui?.MainRunningAppID !== num) {
+      ui?.SetRunningApp?.(num);
+    }
     const numWin = win ? Number(win) : 0;
     if (Number.isFinite(numWin) && numWin > 0) {
-      g.SteamUIStore?.m_WindowStore?.SetFocusedAppWindowID?.(num, numWin);
+      ui?.m_WindowStore?.SetFocusedAppWindowID?.(num, numWin);
     }
-    g.SteamUIStore?.SetRunningApp?.(num);
   } catch {
     // ignore
   }

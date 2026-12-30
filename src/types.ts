@@ -249,6 +249,7 @@ export interface SteamGlobals {
       MainWindowInstance?: SteamWindowInstanceLike;
       SetFocusedAppWindowID?: (appid: number, windowId: number) => void;
     };
+    MainRunningAppID?: number;
     SetRunningApp?: (appid: number) => void;
   };
   SystemPowerStore?: {
